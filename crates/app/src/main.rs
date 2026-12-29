@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use motion::Spring;
 use platform::apps::{
-    activate_or_toggle, close_window, enumerate_windows_cached, extract_file_icon_rgba,
-    launch_path, load_pinned_apps, lock_workstation, scan_start_menu_apps, AppWindow, PinnedApp,
-    StartApp,
+    activate_or_toggle, close_window, enumerate_background_apps, enumerate_windows_cached,
+    extract_file_icon_rgba, launch_path, load_pinned_apps, lock_workstation, quit_background_app,
+    scan_start_menu_apps, AppWindow, BackgroundApp, PinnedApp, StartApp,
 };
 use platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use platform::clipboard::{
@@ -20,7 +20,10 @@ use platform::clipboard::{
     save_clipboard_image_if_any, scan_recent_media_clips, start_file_drag, write_clipboard_media,
     write_clipboard_text, MediaClip,
 };
-use platform::keyboard::{set_start_menu_open, WinKeyHook, WM_APP_TOGGLE_START};
+use platform::keyboard::{
+    reset_win_key_state, set_start_menu_open, WinKeyHook, WM_APP_LOCK_WORKSTATION,
+    WM_APP_TOGGLE_START,
+};
 use platform::media::{
     get_audio_state, media_next, media_play_pause, media_prev, set_master_volume_pct,
     toggle_master_mute,
@@ -31,6 +34,10 @@ use platform::network::{
     wifi_status_summary, BtDevice, WifiNetwork,
 };
 use platform::notifications::{read_windows_notifications, NotificationItem};
+use platform::power::{
+    has_pending_windows_update, hibernate_pc, open_windows_update, restart_pc, shutdown_pc,
+    sign_out_user, sleep_pc, update_and_restart_pc, update_and_shutdown_pc,
+};
 use platform::sysinfo::{
     list_drives, local_date_short, local_datetime, sample_battery, sample_nvidia_gpu_once,
     top_ram_processes, BatteryStatus, CpuSampler, GpuSampler, ProcessUsage, SystemMetrics,
@@ -41,16 +48,19 @@ use platform::taskbar::{
     set_work_area_bottom, spawn_guard_process,
 };
 use platform::window::{
-    capture_mouse, cursor_pos, disable_ime, focus_hwnd, has_window_reaching_bottom,
+    capture_mouse, cursor_pos, disable_ime, dwm_flush, focus_hwnd, has_window_reaching_bottom,
     init_dpi_awareness, is_fullscreen_app_active, is_mouse_button_down, primary_screen_size,
-    register_class, release_mouse, set_timer_resolution_1ms, window_dpi_scale, DwmThumbnail,
-    GlassWindow, LayeredWindow,
+    register_class, register_session_notifications, release_mouse, set_timer_resolution_1ms,
+    unregister_session_notifications, window_dpi_scale, DwmThumbnail, GlassWindow, LayeredWindow,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use render::{
     BarAction, BarItem, BarRenderer, BarVisibility, BtRowView, CalendarAction, CalendarHitTarget,
     ContextAction, ContextHitTarget, HitTarget, HomeAction, HomeHitTarget, HomeTab, HomeView,
     InspectorKind, InspectorRow, ItemRect, MediaClipView, NotificationView, PreviewCardHit,
-    PreviewCardView, StartAction, StartHitTarget, StartMenuItem, WifiRowView,
+    PreviewCardView, StartAction, StartHitTarget, StartMenuItem, StartView, TrayAction,
+    TrayAppView, TrayHitTarget, WifiRowView,
 };
 use tiny_skia::{Color, Pixmap};
 use vfx::FxEngine;
@@ -343,6 +353,7 @@ struct AppState {
     ctx_win: GlassWindow,
     calendar_win: GlassWindow,
     preview_win: GlassWindow,
+    tray_win: GlassWindow,
     renderer: BarRenderer,
     fx: FxEngine,
     telemetry_shared: Arc<Mutex<TelemetrySnapshot>>,
@@ -387,6 +398,9 @@ struct AppState {
     start_filtered: Vec<usize>,
     start_targets: Vec<StartHitTarget>,
     start_hovered: Option<StartAction>,
+    start_view: StartView,
+    start_update_pending: bool,
+    start_power_confirm: Option<StartAction>,
     start_pixmap: Option<Pixmap>,
     start_w: u32,
     start_h: u32,
@@ -456,6 +470,18 @@ struct AppState {
     preview_w: u32,
     preview_h: u32,
     preview_leave_at: Option<Instant>,
+    // Hidden tray / background apps overflow popup
+    tray_apps: Vec<BackgroundApp>,
+    tray_targets: Vec<TrayHitTarget>,
+    tray_hovered: Option<TrayAction>,
+    tray_scroll: usize,
+    tray_pixmap: Option<Pixmap>,
+    tray_w: u32,
+    tray_h: u32,
+    win_hook: Option<WinKeyHook>,
+    hover_tick_count: u32,
+    unlock_rehide_at: Option<Instant>,
+    unlock_rehide_pass: u8,
     // Smart auto-hide spring state
     bar_reveal: Spring,
     bar_hidden: bool,
@@ -508,6 +534,7 @@ fn main() {
     register_class("SakugaInspector", Some(inspector_wnd_proc));
     register_class("SakugaContextMenu", Some(ctx_wnd_proc));
     register_class("SakugaCalendar", Some(calendar_wnd_proc));
+    register_class("SakugaTrayPopup", Some(tray_wnd_proc));
     register_class("SakugaPreview", Some(preview_wnd_proc));
     register_class("SakugaVfxOverlay", None);
 
@@ -560,6 +587,10 @@ fn main() {
         if !try_mode { restore_windows_taskbar(); }
         return;
     };
+    let Some(tray_win) = GlassWindow::create_layered("SakugaTrayPopup", "SakugaTray", 0, 0, 310, 340, false) else {
+        if !try_mode { restore_windows_taskbar(); }
+        return;
+    };
     let Some(preview_win) = GlassWindow::create("SakugaPreview", "SakugaPreview", 0, 0, 270, 184, false, dark, opacity) else {
         if !try_mode { restore_windows_taskbar(); }
         return;
@@ -580,11 +611,13 @@ fn main() {
     let inspector_h = (334.0 * dpi_scale).round() as u32;
     let cal_w = (320.0 * dpi_scale).round() as u32;
     let cal_h = (346.0 * dpi_scale).round() as u32;
+    let tray_w = (310.0 * dpi_scale).round() as u32;
+    let tray_h = (340.0 * dpi_scale).round() as u32;
     let ctx_w = (196.0 * dpi_scale).round() as u32;
     let preview_w = (270.0 * dpi_scale).round() as u32;
     let preview_h = (184.0 * dpi_scale).round() as u32;
 
-    let _win_hook = if !try_mode {
+    let win_hook = if !try_mode {
         WinKeyHook::install(apps_win.hwnd())
     } else {
         None
@@ -633,6 +666,7 @@ fn main() {
         inspector_win,
         ctx_win,
         calendar_win,
+        tray_win,
         preview_win,
         renderer: BarRenderer::new(),
         fx: FxEngine::new(),
@@ -676,6 +710,9 @@ fn main() {
         start_filtered: Vec::new(),
         start_targets: Vec::new(),
         start_hovered: None,
+        start_view: StartView::Apps,
+        start_update_pending: false,
+        start_power_confirm: None,
         start_pixmap: None,
         start_w,
         start_h,
@@ -740,6 +777,17 @@ fn main() {
         preview_w,
         preview_h,
         preview_leave_at: None,
+        tray_apps: Vec::new(),
+        tray_targets: Vec::new(),
+        tray_hovered: None,
+        tray_scroll: 0,
+        tray_pixmap: None,
+        tray_w,
+        tray_h,
+        win_hook,
+        hover_tick_count: 0,
+        unlock_rehide_at: None,
+        unlock_rehide_pass: 0,
         bar_reveal: Spring::snappy(1.0),
         bar_hidden: false,
         desktop_obstructed: false,
@@ -773,15 +821,17 @@ fn main() {
         *s.borrow_mut() = Some(state);
     });
 
+    register_session_notifications(timer_hwnd);
     unsafe {
         SetTimer(timer_hwnd, TIMER_SLOW, 1500, None);
-        SetTimer(timer_hwnd, TIMER_HOVER, 40, None);
+        SetTimer(timer_hwnd, TIMER_HOVER, 50, None);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    unregister_session_notifications(timer_hwnd);
 
     STATE.with(|s| {
         if let Ok(b) = s.try_borrow() {
@@ -823,7 +873,7 @@ impl AppState {
         }
     }
 
-    fn own_hwnds(&self) -> [isize; 15] {
+    fn own_hwnds(&self) -> [isize; 16] {
         [
             self.cpu_win.hwnd() as isize,
             self.ram_win.hwnd() as isize,
@@ -838,6 +888,7 @@ impl AppState {
             self.inspector_win.hwnd() as isize,
             self.ctx_win.hwnd() as isize,
             self.calendar_win.hwnd() as isize,
+            self.tray_win.hwnd() as isize,
             self.preview_win.hwnd() as isize,
             self.vfx_win.hwnd() as isize,
         ]
@@ -866,6 +917,7 @@ impl AppState {
         self.close_inspector();
         self.close_ctx_menu();
         self.close_calendar();
+        self.close_tray_popup();
         self.close_preview();
     }
 
@@ -875,6 +927,7 @@ impl AppState {
             || self.inspector_win.is_visible()
             || self.ctx_win.is_visible()
             || self.calendar_win.is_visible()
+            || self.tray_win.is_visible()
     }
 
     fn point_in_open_popup(&self, cx: i32, cy: i32) -> bool {
@@ -890,6 +943,7 @@ impl AppState {
             || hit(&self.inspector_win)
             || hit(&self.ctx_win)
             || hit(&self.calendar_win)
+            || hit(&self.tray_win)
     }
 
     fn apply_bar_reveal_pos(&mut self) {
@@ -1007,21 +1061,78 @@ impl AppState {
         self.stop_anim_timer();
     }
 
-    fn on_hover_tick(&mut self) {
+    fn on_session_lock(&mut self) {
+        self.close_all_popups();
+        self.fx.clear();
+        self.vfx_win.hide();
+        self.vfx_win.release_buffer();
+        self.vfx_pixmap = None;
+        reset_win_key_state();
+        dwm_flush();
+    }
+
+    fn on_session_unlock(&mut self) {
+        self.close_all_popups();
+        self.fx.clear();
+        self.vfx_win.hide();
+        self.vfx_win.release_buffer();
+        self.vfx_pixmap = None;
+        reset_win_key_state();
         if !self.try_mode {
-            ensure_taskbar_hidden();
+            if let Some(h) = self.win_hook.as_mut() {
+                h.reinstall(self.apps_win.hwnd());
+            } else {
+                self.win_hook = WinKeyHook::install(self.apps_win.hwnd());
+            }
+            hide_windows_taskbar(self.cfg.auto_hide);
+            let _ = ensure_taskbar_hidden();
+            self.unlock_rehide_at = Some(Instant::now());
+            self.unlock_rehide_pass = 0;
+        }
+        self.refresh_all();
+        self.layout_and_render_all();
+        dwm_flush();
+    }
+
+    fn on_hover_tick(&mut self) {
+        self.hover_tick_count = self.hover_tick_count.wrapping_add(1);
+        if !self.try_mode {
+            if let Some(t) = self.unlock_rehide_at {
+                let elapsed = t.elapsed().as_millis();
+                if self.unlock_rehide_pass == 0 && elapsed >= 800 {
+                    self.unlock_rehide_pass = 1;
+                    hide_windows_taskbar(self.cfg.auto_hide);
+                    let _ = ensure_taskbar_hidden();
+                    if let Some(h) = self.win_hook.as_mut() {
+                        h.reinstall(self.apps_win.hwnd());
+                    }
+                } else if self.unlock_rehide_pass == 1 && elapsed >= 2200 {
+                    self.unlock_rehide_at = None;
+                    hide_windows_taskbar(self.cfg.auto_hide);
+                    let _ = ensure_taskbar_hidden();
+                    if let Some(h) = self.win_hook.as_mut() {
+                        h.reinstall(self.apps_win.hwnd());
+                    }
+                }
+            }
         }
         let own = self.own_hwnds();
-        if !self.try_mode && is_fullscreen_app_active(&own) {
-            if !self.fullscreen_suppressed || !self.bar_hidden || self.any_popup_open() {
-                self.fullscreen_suppressed = true;
-                self.hide_bar_immediately();
+        let slow_poll = self.hover_tick_count % 5 == 0;
+        if !self.try_mode && slow_poll {
+            let fs = is_fullscreen_app_active(&own);
+            if fs {
+                if !self.fullscreen_suppressed || !self.bar_hidden || self.any_popup_open() {
+                    self.fullscreen_suppressed = true;
+                    self.hide_bar_immediately();
+                }
+                return;
             }
+            if self.fullscreen_suppressed {
+                self.fullscreen_suppressed = false;
+                self.hide_grace_since = None;
+            }
+        } else if self.fullscreen_suppressed {
             return;
-        }
-        if self.fullscreen_suppressed {
-            self.fullscreen_suppressed = false;
-            self.hide_grace_since = None;
         }
         if self.inspector_win.is_visible() && self.sync_telemetry_from_worker() {
             self.render_inspector();
@@ -1134,7 +1245,9 @@ impl AppState {
             return;
         }
 
-        self.desktop_obstructed = has_window_reaching_bottom(&own, self.bar_y);
+        if slow_poll {
+            self.desktop_obstructed = has_window_reaching_bottom(&own, self.bar_y);
+        }
 
         let keep_visible = !self.desktop_obstructed
             || self.any_popup_open()
@@ -1288,6 +1401,7 @@ impl AppState {
         self.preview_win.hide();
         self.preview_win.release_buffer();
         self.preview_pixmap = None;
+        dwm_flush();
     }
 
     fn poll_clipboard(&mut self) {
@@ -1481,7 +1595,7 @@ impl AppState {
         let temp_w = (88.0 * s).round() as i32;
         let pill_w = (192.0 * s).round() as i32;
         let show_bat = self.battery.present && self.cfg.show_battery;
-        let status_w = ((if show_bat { 184.0 } else { 156.0 }) * s).round() as i32;
+        let status_w = ((if show_bat { 212.0 } else { 184.0 }) * s).round() as i32;
 
         let mut fixed = status_w;
         let mut visible_count = 2usize; // apps + status
@@ -1669,8 +1783,10 @@ impl AppState {
 
     fn render_status_island(&mut self) {
         let dark = self.cfg.is_dark();
-        let hov_island = self.hovered_island_idx == Some(7) || self.calendar_win.is_visible();
+        let hov_island = self.hovered_island_idx == Some(7) || self.calendar_win.is_visible() || self.tray_win.is_visible();
         let hov_cal = self.hovered == Some(BarAction::Calendar);
+        let hov_overflow = self.hovered == Some(BarAction::TrayOverflow);
+        let overflow_open = self.tray_win.is_visible();
         let hov_tray = self.hovered == Some(BarAction::QuickTray);
         let lift = self.island_lift[7].pos;
         if let Some(pm) = Self::ensure_island_pixmap(&mut self.island_pixmaps[7], self.status_win.width(), self.status_win.height()) {
@@ -1687,6 +1803,8 @@ impl AppState {
                 self.battery.charging,
                 hov_island,
                 hov_cal,
+                hov_overflow,
+                overflow_open,
                 hov_tray,
                 lift,
                 dark,
@@ -1695,6 +1813,88 @@ impl AppState {
             );
             self.status_win.update_rgba(pm.data(), pm.width(), pm.height());
         }
+    }
+
+    fn refresh_tray_apps(&mut self) {
+        let mut visible_exes: HashSet<String> = HashSet::new();
+        for slot in &self.slots {
+            if let SlotKind::Running { exe_name, .. } = slot {
+                if !exe_name.is_empty() {
+                    visible_exes.insert(exe_name.to_lowercase());
+                }
+            }
+        }
+        self.tray_apps = enumerate_background_apps(&visible_exes);
+        let max_scroll = self.tray_apps.len().saturating_sub(5);
+        if self.tray_scroll > max_scroll {
+            self.tray_scroll = max_scroll;
+        }
+    }
+
+    fn toggle_tray_popup(&mut self) {
+        if self.tray_win.is_visible() {
+            self.close_tray_popup();
+        } else {
+            self.close_all_popups();
+            self.refresh_tray_apps();
+            self.tray_hovered = None;
+            self.tray_scroll = 0;
+            let (sw, _) = primary_screen_size();
+            let st_right = self.status_win.x() + self.status_win.width() as i32;
+            let tx = (st_right - self.tray_w as i32).clamp(12, (sw - self.tray_w as i32 - 12).max(12));
+            let ty = (self.bar_y - self.tray_h as i32 - (12.0 * self.dpi_scale).round() as i32).max(16);
+            self.tray_win.set_pos(tx, ty, self.tray_w as i32, self.tray_h as i32);
+            self.render_tray_popup();
+            self.tray_win.show();
+            self.tray_win.bring_to_topmost();
+            self.render_status_island();
+            if self.fx.is_active() { self.vfx_win.bring_to_topmost(); }
+        }
+    }
+
+    fn close_tray_popup(&mut self) {
+        if !self.tray_win.is_visible() && self.tray_pixmap.is_none() {
+            return;
+        }
+        self.tray_win.hide();
+        self.tray_win.release_buffer();
+        self.tray_pixmap = None;
+        self.tray_hovered = None;
+        self.tray_apps.clear();
+        self.render_status_island();
+    }
+
+    fn render_tray_popup(&mut self) {
+        let needs_new = self
+            .tray_pixmap
+            .as_ref()
+            .map(|p| p.width() != self.tray_w || p.height() != self.tray_h)
+            .unwrap_or(true);
+        if needs_new {
+            self.tray_pixmap = Pixmap::new(self.tray_w, self.tray_h);
+        }
+        let Some(pixmap) = self.tray_pixmap.as_mut() else { return; };
+        let views: Vec<TrayAppView<'_>> = self
+            .tray_apps
+            .iter()
+            .map(|a| TrayAppView {
+                name: &a.name,
+                proc_count: a.pids.len(),
+                icon_w: a.icon_w,
+                icon_h: a.icon_h,
+                icon_rgba: a.icon_rgba.as_deref(),
+            })
+            .collect();
+        self.tray_targets = self.renderer.draw_tray_popup(
+            pixmap,
+            &views,
+            self.tray_scroll,
+            self.cfg.is_dark(),
+            self.cfg.glass_opacity,
+            self.dpi_scale,
+            self.tray_hovered,
+        );
+        self.tray_win.update_rgba(pixmap.data(), pixmap.width(), pixmap.height());
     }
 
     fn render_vfx(&mut self) {
@@ -1734,6 +1934,9 @@ impl AppState {
             }
             self.start_query.clear();
             self.start_hovered = None;
+            self.start_view = StartView::Apps;
+            self.start_power_confirm = None;
+            self.start_update_pending = has_pending_windows_update();
             self.update_start_filter();
             let (sw, _) = primary_screen_size();
             let sx = (sw - self.start_w as i32) / 2;
@@ -1752,6 +1955,8 @@ impl AppState {
         self.start_win.release_buffer();
         self.start_pixmap = None;
         self.start_hovered = None;
+        self.start_view = StartView::Apps;
+        self.start_power_confirm = None;
         self.start_icons.clear();
     }
 
@@ -2154,7 +2359,18 @@ impl AppState {
             let (iw, ih, ib) = self.start_icons.get(&app.path).map(|(w, h, b)| (*w, *h, b.as_deref())).unwrap_or((0, 0, None));
             StartMenuItem { name: &app.name, icon_w: iw, icon_h: ih, icon_rgba: ib }
         }).collect();
-        self.start_targets = self.renderer.draw_start_menu(pixmap, &self.start_query, &items, self.cfg.is_dark(), self.cfg.glass_opacity, self.dpi_scale, self.start_hovered);
+        self.start_targets = self.renderer.draw_start_menu(
+            pixmap,
+            self.start_view,
+            &self.start_query,
+            &items,
+            self.start_update_pending,
+            self.start_power_confirm,
+            self.cfg.is_dark(),
+            self.cfg.glass_opacity,
+            self.dpi_scale,
+            self.start_hovered,
+        );
         self.start_win.update_rgba(pixmap.data(), pixmap.width(), pixmap.height());
     }
 
@@ -2282,6 +2498,8 @@ impl AppState {
             }
             if prev == Some(BarAction::Calendar)
                 || action == Some(BarAction::Calendar)
+                || prev == Some(BarAction::TrayOverflow)
+                || action == Some(BarAction::TrayOverflow)
                 || prev == Some(BarAction::QuickTray)
                 || action == Some(BarAction::QuickTray)
             {
@@ -2352,6 +2570,14 @@ impl AppState {
                             self.render_vfx();
                         }
                         self.toggle_calendar();
+                    }
+                    BarAction::TrayOverflow => {
+                        if self.cfg.vfx_enabled {
+                            self.fx.spawn_click_impact(ox, oy, s * 0.78, "kachi");
+                            self.ensure_anim_timer();
+                            self.render_vfx();
+                        }
+                        self.toggle_tray_popup();
                     }
                     BarAction::QuickTray => {
                         if self.cfg.vfx_enabled {
@@ -2553,6 +2779,10 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             STATE.with(|s| { if let Ok(mut g) = s.try_borrow_mut() { if let Some(st) = g.as_mut() { st.on_island_right_click(hwnd, lx, ly); } } });
             0
         }
+        WM_APP_LOCK_WORKSTATION => {
+            lock_workstation();
+            0
+        }
         WM_APP_TOGGLE_START => {
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
@@ -2580,8 +2810,12 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
                         if wparam == TIMER_SLOW {
-                            if !st.try_mode {
-                                ensure_taskbar_hidden();
+                            if !st.try_mode && ensure_taskbar_hidden() {
+                                if let Some(h) = st.win_hook.as_mut() {
+                                    h.reinstall(st.apps_win.hwnd());
+                                } else {
+                                    st.win_hook = WinKeyHook::install(st.apps_win.hwnd());
+                                }
                             }
                             st.radio_poll_counter = st.radio_poll_counter.wrapping_add(1);
                             if st.radio_poll_counter % 3 == 0 {
@@ -2609,6 +2843,32 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 }
             });
             0
+        }
+        WM_WTSSESSION_CHANGE => {
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        if wparam == WTS_SESSION_LOCK {
+                            st.on_session_lock();
+                        } else if wparam == WTS_SESSION_UNLOCK {
+                            st.on_session_unlock();
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            st.on_session_unlock();
+                        }
+                    }
+                });
+            }
+            1
         }
         WM_DESTROY => { PostQuitMessage(0); 0 }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2650,13 +2910,25 @@ unsafe extern "system" fn start_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         WM_LBUTTONDOWN => {
             let lx = (lparam & 0xFFFF) as i16 as f32;
             let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
-            enum Def { Launch(String), Lock, Quit }
+            enum Def {
+                Launch(String),
+                Lock,
+                Sleep,
+                Hibernate,
+                SignOut,
+                Restart(bool),
+                Shutdown(bool),
+                WinUpdate,
+                Quit,
+            }
             let def = STATE.with(|s| {
                 let Ok(mut g) = s.try_borrow_mut() else { return None; };
                 let st = g.as_mut()?;
                 let Some(hit) = st.start_targets.iter().find(|t| t.rect.contains(lx, ly)).map(|t| t.action) else {
+                    st.start_power_confirm = None;
                     st.start_win.show_and_focus();
                     focus_hwnd(hwnd);
+                    st.render_start_menu();
                     return None;
                 };
                 match hit {
@@ -2674,11 +2946,74 @@ unsafe extern "system" fn start_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     }
                     StartAction::Settings => { st.close_start_menu(); Some(Def::Launch("ms-settings:".to_string())) }
                     StartAction::Explorer => { st.close_start_menu(); Some(Def::Launch("explorer.exe".to_string())) }
-                    StartAction::Lock => { st.close_start_menu(); Some(Def::Lock) }
+                    StartAction::PowerMenu => {
+                        st.start_view = StartView::Power;
+                        st.start_power_confirm = None;
+                        st.start_hovered = None;
+                        st.start_update_pending = has_pending_windows_update();
+                        st.render_start_menu();
+                        None
+                    }
+                    StartAction::PowerBack => {
+                        st.start_view = StartView::Apps;
+                        st.start_power_confirm = None;
+                        st.start_hovered = None;
+                        st.render_start_menu();
+                        None
+                    }
+                    StartAction::PowerLock => { st.close_start_menu(); Some(Def::Lock) }
+                    StartAction::PowerSleep => { st.close_start_menu(); Some(Def::Sleep) }
+                    StartAction::PowerHibernate => { st.close_start_menu(); Some(Def::Hibernate) }
+                    StartAction::PowerWindowsUpdate => { st.close_start_menu(); Some(Def::WinUpdate) }
+                    StartAction::PowerSignOut => {
+                        if st.start_power_confirm == Some(StartAction::PowerSignOut) {
+                            st.close_start_menu();
+                            Some(Def::SignOut)
+                        } else {
+                            st.start_power_confirm = Some(StartAction::PowerSignOut);
+                            st.render_start_menu();
+                            None
+                        }
+                    }
+                    StartAction::PowerRestart => {
+                        if st.start_power_confirm == Some(StartAction::PowerRestart) {
+                            let upd = st.start_update_pending;
+                            st.close_start_menu();
+                            Some(Def::Restart(upd))
+                        } else {
+                            st.start_power_confirm = Some(StartAction::PowerRestart);
+                            st.render_start_menu();
+                            None
+                        }
+                    }
+                    StartAction::PowerShutdown => {
+                        if st.start_power_confirm == Some(StartAction::PowerShutdown) {
+                            let upd = st.start_update_pending;
+                            st.close_start_menu();
+                            Some(Def::Shutdown(upd))
+                        } else {
+                            st.start_power_confirm = Some(StartAction::PowerShutdown);
+                            st.render_start_menu();
+                            None
+                        }
+                    }
                     StartAction::QuitBar => { st.close_start_menu(); Some(Def::Quit) }
                 }
             });
-            match def { Some(Def::Launch(p)) => launch_path(&p), Some(Def::Lock) => lock_workstation(), Some(Def::Quit) => PostQuitMessage(0), None => {} }
+            match def {
+                Some(Def::Launch(p)) => launch_path(&p),
+                Some(Def::Lock) => lock_workstation(),
+                Some(Def::Sleep) => sleep_pc(),
+                Some(Def::Hibernate) => hibernate_pc(),
+                Some(Def::SignOut) => sign_out_user(),
+                Some(Def::Restart(true)) => update_and_restart_pc(),
+                Some(Def::Restart(false)) => restart_pc(),
+                Some(Def::Shutdown(true)) => update_and_shutdown_pc(),
+                Some(Def::Shutdown(false)) => shutdown_pc(),
+                Some(Def::WinUpdate) => open_windows_update(),
+                Some(Def::Quit) => PostQuitMessage(0),
+                None => {}
+            }
             0
         }
         WM_KEYDOWN => {
@@ -3552,6 +3887,123 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 Some(PrevAct::Activate(h)) => activate_or_toggle(h),
                 Some(PrevAct::Close(h)) => close_window(h),
                 None => {}
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            STATE.with(|s| { if let Ok(b) = s.try_borrow() { if let Some(st) = b.as_ref() { st.tray_win.paint(hdc); } } });
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let lx = (lparam & 0xFFFF) as i16 as f32;
+            let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        let act = st.tray_targets.iter().find(|t| t.rect.contains(lx, ly)).map(|t| t.action);
+                        if act != st.tray_hovered {
+                            st.tray_hovered = act;
+                            st.render_tray_popup();
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16;
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        let max_scroll = st.tray_apps.len().saturating_sub(5);
+                        if delta < 0 && st.tray_scroll < max_scroll {
+                            st.tray_scroll += 1;
+                            st.render_tray_popup();
+                        } else if delta > 0 && st.tray_scroll > 0 {
+                            st.tray_scroll -= 1;
+                            st.render_tray_popup();
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let lx = (lparam & 0xFFFF) as i16 as f32;
+            let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            enum Def { Open(String), Quit(String) }
+            let def = STATE.with(|s| {
+                let Ok(mut g) = s.try_borrow_mut() else { return None; };
+                let st = g.as_mut()?;
+                let hit = st.tray_targets.iter().find(|t| t.rect.contains(lx, ly)).map(|t| t.action)?;
+                match hit {
+                    TrayAction::Refresh => {
+                        st.refresh_tray_apps();
+                        st.render_tray_popup();
+                        None
+                    }
+                    TrayAction::OpenApp(idx) => {
+                        let path = st.tray_apps.get(idx)?.exe_path.clone();
+                        st.close_tray_popup();
+                        Some(Def::Open(path))
+                    }
+                    TrayAction::QuitApp(idx) => {
+                        let exe = st.tray_apps.get(idx)?.exe_name.clone();
+                        Some(Def::Quit(exe))
+                    }
+                }
+            });
+            match def {
+                Some(Def::Open(p)) => launch_path(&p),
+                Some(Def::Quit(exe)) => {
+                    quit_background_app(&exe);
+                    STATE.with(|s| {
+                        if let Ok(mut g) = s.try_borrow_mut() {
+                            if let Some(st) = g.as_mut() {
+                                st.refresh_tray_apps();
+                                st.render_tray_popup();
+                            }
+                        }
+                    });
+                }
+                None => {}
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let lx = (lparam & 0xFFFF) as i16 as f32;
+            let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let quit_exe = STATE.with(|s| {
+                let Ok(mut g) = s.try_borrow_mut() else { return None; };
+                let st = g.as_mut()?;
+                let hit = st.tray_targets.iter().find(|t| t.rect.contains(lx, ly)).map(|t| t.action)?;
+                match hit {
+                    TrayAction::OpenApp(idx) | TrayAction::QuitApp(idx) => {
+                        Some(st.tray_apps.get(idx)?.exe_name.clone())
+                    }
+                    TrayAction::Refresh => None,
+                }
+            });
+            if let Some(exe) = quit_exe {
+                quit_background_app(&exe);
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        if let Some(st) = g.as_mut() {
+                            st.refresh_tray_apps();
+                            st.render_tray_popup();
+                        }
+                    }
+                });
             }
             0
         }

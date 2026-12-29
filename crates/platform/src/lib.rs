@@ -7,6 +7,7 @@ pub mod keyboard;
 pub mod media;
 pub mod network;
 pub mod notifications;
+pub mod power;
 pub mod sysinfo;
 pub mod taskbar;
 pub mod window;

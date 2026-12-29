@@ -1,7 +1,9 @@
 //! Top-level window enumeration, pinned taskbar shortcuts, icon extraction (RGBA), and Start trigger.
 
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
@@ -9,6 +11,9 @@ use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -604,4 +609,212 @@ unsafe fn read_bitmap_rgba(hbm: windows_sys::Win32::Graphics::Gdi::HBITMAP) -> O
         px[3] = a;
     }
     Some((w, h, pixels))
+}
+
+/// A background/tray desktop app that is still running with a hidden HWND
+/// (e.g. Zalo, Gemini) even after its main window was closed.
+#[derive(Clone)]
+pub struct BackgroundApp {
+    pub name: String,
+    pub exe_name: String,
+    pub exe_path: String,
+    pub pids: Vec<u32>,
+    pub icon_w: u32,
+    pub icon_h: u32,
+    pub icon_rgba: Option<Vec<u8>>,
+}
+
+const CREATE_NO_WINDOW_FLAGS: u32 = 0x0800_0000;
+
+/// Terminate a background/tray app and its child processes cleanly via `taskkill.exe /IM <exe> /T /F`.
+pub fn quit_background_app(exe_name: &str) {
+    if exe_name.trim().is_empty() {
+        return;
+    }
+    let _ = Command::new("taskkill.exe")
+        .args(["/IM", exe_name, "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW_FLAGS)
+        .status();
+}
+
+/// Enumerate user desktop apps currently running in the background (hidden HWND, no visible taskbar slot).
+pub fn enumerate_background_apps(visible_exes: &HashSet<String>) -> Vec<BackgroundApp> {
+    // 1. Collect all PIDs owning any top-level HWND (visible OR hidden — tray apps keep hidden HWNDs).
+    let mut hwnd_pids: HashSet<u32> = HashSet::new();
+    unsafe extern "system" fn collect_hwnd_pids(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let set = &mut *(lparam as *mut HashSet<u32>);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            set.insert(pid);
+        }
+        1
+    }
+    unsafe {
+        EnumWindows(
+            Some(collect_hwnd_pids),
+            &mut hwnd_pids as *mut HashSet<u32> as LPARAM,
+        );
+    }
+
+    // 2. Snapshot running processes and group by lowercased exe filename.
+    struct Group {
+        exe_name: String,
+        exe_path: String,
+        pids: Vec<u32>,
+        has_hwnd: bool,
+    }
+    let mut groups: HashMap<String, Group> = HashMap::new();
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == -1 {
+        return Vec::new();
+    }
+    unsafe {
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let pid = entry.th32ProcessID;
+                let has_hwnd = hwnd_pids.contains(&pid);
+                if pid > 4 {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let raw_exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    let exe_lower = raw_exe.to_lowercase();
+                    if !visible_exes.contains(&exe_lower) {
+                        if let Some(g) = groups.get_mut(&exe_lower) {
+                            g.pids.push(pid);
+                            g.has_hwnd |= has_hwnd;
+                        } else if has_hwnd {
+                            if let Some(path) = get_pid_image_path(pid) {
+                                groups.insert(
+                                    exe_lower.clone(),
+                                    Group {
+                                        exe_name: raw_exe,
+                                        exe_path: path,
+                                        pids: vec![pid],
+                                        has_hwnd: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+
+    const EXCLUDED_EXES: &[&str] = &[
+        "explorer.exe",
+        "sakuga-bar.exe",
+        "applicationframehost.exe",
+        "textinputhost.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "runtimebroker.exe",
+        "lockapp.exe",
+        "ctfmon.exe",
+        "conhost.exe",
+        "dllhost.exe",
+        "sihost.exe",
+        "taskhostw.exe",
+        "msedgewebview2.exe",
+        "node.exe",
+        "python.exe",
+        "pythonw.exe",
+        "language_server.exe",
+        "blender-mcp.exe",
+        "lsb.exe",
+        "zalocall.exe",
+        "zalocap.exe",
+        "widgetboard.exe",
+        "widgetservice.exe",
+        "phoneexperiencehost.exe",
+        "crossdeviceservice.exe",
+        "microsoftstartfeedprovider.exe",
+    ];
+    const EXCLUDED_PATH_PARTS: &[&str] = &[
+        r"\windows\system32\",
+        r"\windows\syswow64\",
+        r"\windows\systemapps\",
+        r"\windows\immersivecontrolpanel\",
+        r"\windows\winsxs\",
+        r"\windowsapps\microsoft",
+        r"\edgewebview\",
+        r"\vantageservice\",
+    ];
+    const EXCLUDED_STEM_PARTS: &[&str] = &[
+        "crashpad",
+        "helper",
+        "updater",
+        "launcher",
+        "connector",
+        "service",
+        "broker",
+        "addin",
+        "webview",
+    ];
+
+    let mut out = Vec::new();
+    for (exe_lower, g) in groups {
+        if !g.has_hwnd {
+            continue;
+        }
+        if EXCLUDED_EXES.contains(&exe_lower.as_str()) {
+            continue;
+        }
+        let path_lower = g.exe_path.to_lowercase();
+        if EXCLUDED_PATH_PARTS.iter().any(|p| path_lower.contains(p)) {
+            continue;
+        }
+        let stem_lower = exe_lower.strip_suffix(".exe").unwrap_or(&exe_lower);
+        if EXCLUDED_STEM_PARTS.iter().any(|p| stem_lower.contains(p)) {
+            continue;
+        }
+        let name = g
+            .exe_name
+            .strip_suffix(".exe")
+            .or_else(|| g.exe_name.strip_suffix(".EXE"))
+            .unwrap_or(&g.exe_name)
+            .to_string();
+        let (icon_w, icon_h, icon_rgba) = extract_file_icon_rgba(&g.exe_path);
+        out.push(BackgroundApp {
+            name,
+            exe_name: g.exe_name,
+            exe_path: g.exe_path,
+            pids: g.pids,
+            icon_w,
+            icon_h,
+            icon_rgba,
+        });
+    }
+
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn get_pid_image_path(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 520];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
+    }
 }

@@ -25,7 +25,29 @@ pub enum BarAction {
     App(usize),
     CenterPill,
     Calendar,
+    TrayOverflow,
     QuickTray,
+}
+
+pub struct TrayAppView<'a> {
+    pub name: &'a str,
+    pub proc_count: usize,
+    pub icon_w: u32,
+    pub icon_h: u32,
+    pub icon_rgba: Option<&'a [u8]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Refresh,
+    OpenApp(usize),
+    QuitApp(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TrayHitTarget {
+    pub action: TrayAction,
+    pub rect: ItemRect,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,13 +82,27 @@ pub struct StartMenuItem<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartView {
+    Apps,
+    Power,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartAction {
     SearchBox,
     AppTile(usize),
     Settings,
     Explorer,
-    Lock,
+    PowerMenu,
     QuitBar,
+    PowerBack,
+    PowerLock,
+    PowerSleep,
+    PowerHibernate,
+    PowerSignOut,
+    PowerRestart,
+    PowerShutdown,
+    PowerWindowsUpdate,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1295,6 +1331,8 @@ impl BarRenderer {
         bat_charging: bool,
         hovered_island: bool,
         hovered_calendar: bool,
+        hovered_overflow: bool,
+        overflow_open: bool,
         hovered_tray: bool,
         lift: f32,
         dark: bool,
@@ -1343,7 +1381,63 @@ impl BarRenderer {
             pixmap.fill_path(&div, &dp, FillRule::Winding, Transform::identity(), None);
         }
 
-        let tray_x = div_x + 5.0 * s;
+        let overflow_rect = ItemRect {
+            x: div_x + 4.0 * s,
+            y: py + 4.0 * s,
+            w: 24.0 * s,
+            h: (rh - 8.0 * s).max(16.0),
+        };
+        if hovered_overflow || overflow_open {
+            self.draw_3d_slot_bubble(
+                pixmap,
+                overflow_rect.x,
+                overflow_rect.y,
+                overflow_rect.w,
+                overflow_rect.h,
+                overflow_rect.h * 0.5,
+                if overflow_open { 0.96 } else { 0.88 },
+                false,
+                dark,
+                s,
+            );
+        }
+        {
+            let ocx = overflow_rect.x + overflow_rect.w * 0.5;
+            let ocy = py + rh * 0.5 + dy * 0.5;
+            let cw = 4.5 * s;
+            let ch = 2.8 * s;
+            let mut pb = PathBuilder::new();
+            if overflow_open {
+                pb.move_to(ocx - cw, ocy - ch * 0.6);
+                pb.line_to(ocx, ocy + ch * 0.9);
+                pb.line_to(ocx + cw, ocy - ch * 0.6);
+            } else {
+                pb.move_to(ocx - cw, ocy + ch * 0.6);
+                pb.line_to(ocx, ocy - ch * 0.9);
+                pb.line_to(ocx + cw, ocy + ch * 0.6);
+            }
+            if let Some(chev) = pb.finish() {
+                let mut cp = Paint::default();
+                cp.anti_alias = true;
+                cp.set_color(text_main);
+                let cst = Stroke {
+                    width: 1.55 * s,
+                    line_cap: tiny_skia::LineCap::Round,
+                    line_join: tiny_skia::LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&chev, &cp, &cst, Transform::identity(), None);
+            }
+        }
+
+        let div2_x = overflow_rect.x + overflow_rect.w + 3.0 * s;
+        if let Some(div2) = rounded_rect(div2_x, py + 12.0 * s, 1.0 * s, (rh - 24.0 * s).max(6.0), 0.5) {
+            let mut dp = Paint::default();
+            dp.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x2a));
+            pixmap.fill_path(&div2, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        let tray_x = div2_x + 4.0 * s;
         let tray_rect = ItemRect {
             x: tray_x,
             y: py + 4.0 * s,
@@ -1372,6 +1466,7 @@ impl BarRenderer {
 
         vec![
             HitTarget { action: BarAction::Calendar, rect: cal_rect },
+            HitTarget { action: BarAction::TrayOverflow, rect: overflow_rect },
             HitTarget { action: BarAction::QuickTray, rect: tray_rect },
         ]
     }
@@ -1380,8 +1475,11 @@ impl BarRenderer {
     pub fn draw_start_menu(
         &self,
         pixmap: &mut Pixmap,
+        view: StartView,
         query: &str,
         apps: &[StartMenuItem<'_>],
+        update_pending: bool,
+        confirm_action: Option<StartAction>,
         dark: bool,
         glass_opacity: u8,
         dpi_scale: f32,
@@ -1393,6 +1491,128 @@ impl BarRenderer {
         let h = pixmap.height() as f32;
         let text_main = if dark { Color::from_rgba8(0xff, 0xff, 0xff, 0xff) } else { Color::from_rgba8(0x1d, 0x1a, 0x4a, 0xff) };
         let text_dim = if dark { Color::from_rgba8(0xe0, 0xde, 0xff, 0xd0) } else { Color::from_rgba8(0x5a, 0x4f, 0xd8, 0xcc) };
+        let accent = Color::from_rgba8(0xff, 0x5f, 0xa8, 0xe8);
+        let amber = Color::from_rgba8(0xf5, 0x9e, 0x0b, 0xe8);
+
+        if view == StartView::Power {
+            let mut targets = Vec::with_capacity(8);
+            let pad = 22.0 * s;
+            let inner_w = w - pad * 2.0;
+            let hdr_y = 20.0 * s;
+            let back_rect = ItemRect { x: pad, y: hdr_y, w: 78.0 * s, h: 30.0 * s };
+            self.draw_pill_button_fx(pixmap, back_rect, "<- Back", hovered == Some(StartAction::PowerBack), false, accent, text_main, 11.0 * s, 1.0, s);
+            targets.push(StartHitTarget { action: StartAction::PowerBack, rect: back_rect });
+
+            self.draw_text_centered(pixmap, "Power & Updates", 15.5 * s, w * 0.5, hdr_y + 15.0 * s, text_main);
+
+            let badge_w = 104.0 * s;
+            let badge_rect = ItemRect { x: w - pad - badge_w, y: hdr_y + 2.0 * s, w: badge_w, h: 26.0 * s };
+            self.draw_3d_glass_button(
+                pixmap,
+                badge_rect.x,
+                badge_rect.y,
+                badge_rect.w,
+                badge_rect.h,
+                badge_rect.h * 0.5,
+                if update_pending { Some(accent) } else { None },
+                false,
+                0.0,
+                s,
+            );
+            self.draw_text_centered(
+                pixmap,
+                if update_pending { "Update Ready" } else { "Up to date" },
+                9.8 * s,
+                badge_rect.x + badge_rect.w * 0.5,
+                badge_rect.y + badge_rect.h * 0.5,
+                if update_pending { Color::from_rgba8(0xff, 0xff, 0xff, 0xff) } else { text_dim },
+            );
+
+            let grid_y = hdr_y + 50.0 * s;
+            let gap = 10.0 * s;
+            let card_w = (inner_w - gap) * 0.5;
+            let card_h = 68.0 * s;
+
+            let cards: [(StartAction, &str, &str, Option<Color>, bool); 6] = [
+                (StartAction::PowerLock, "Lock", "Lock screen · Win+L", None, false),
+                (StartAction::PowerSleep, "Sleep", "Low-power standby", None, false),
+                (StartAction::PowerHibernate, "Hibernate", "Save session to disk", None, false),
+                (StartAction::PowerSignOut, "Sign out", "Close apps & sign out", None, true),
+                (
+                    StartAction::PowerRestart,
+                    if update_pending { "Update & Restart" } else { "Restart" },
+                    if update_pending { "Install updates & reboot" } else { "Restart Windows" },
+                    if update_pending { Some(amber) } else { None },
+                    true,
+                ),
+                (
+                    StartAction::PowerShutdown,
+                    if update_pending { "Update & Shut down" } else { "Shut down" },
+                    if update_pending { "Install updates & power off" } else { "Turn off PC" },
+                    if update_pending { Some(accent) } else { None },
+                    true,
+                ),
+            ];
+
+            for (idx, (act, title, sub, base_tint, needs_confirm)) in cards.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let cx = pad + col * (card_w + gap);
+                let cy = grid_y + row * (card_h + gap);
+                let rect = ItemRect { x: cx, y: cy, w: card_w, h: card_h };
+                let is_hov = hovered == Some(*act);
+                let is_confirm = *needs_confirm && confirm_action == Some(*act);
+                let tint = if is_confirm { Some(accent) } else { *base_tint };
+                self.draw_3d_glass_button(pixmap, cx, cy, card_w, card_h, 16.0 * s, tint, is_hov || is_confirm, 1.0, s);
+                let sub_txt = if is_confirm { "Click again to confirm!" } else { *sub };
+                self.draw_text_left(pixmap, title, 13.5 * s, cx + 18.0 * s, cy + card_h * 0.37, text_main);
+                self.draw_text_left(
+                    pixmap,
+                    sub_txt,
+                    10.0 * s,
+                    cx + 18.0 * s,
+                    cy + card_h * 0.69,
+                    if is_confirm { Color::from_rgba8(0xff, 0xff, 0xff, 0xff) } else { text_dim },
+                );
+                targets.push(StartHitTarget { action: *act, rect });
+            }
+
+            let upd_y = grid_y + 3.0 * (card_h + gap) + 4.0 * s;
+            let upd_h = 46.0 * s;
+            let upd_rect = ItemRect { x: pad, y: upd_y, w: inner_w, h: upd_h };
+            let upd_hov = hovered == Some(StartAction::PowerWindowsUpdate);
+            self.draw_3d_glass_button(
+                pixmap,
+                pad,
+                upd_y,
+                inner_w,
+                upd_h,
+                15.0 * s,
+                if update_pending { Some(accent) } else { None },
+                upd_hov,
+                1.0,
+                s,
+            );
+            let upd_sub = if update_pending {
+                "Pending updates ready to install · Open Settings"
+            } else {
+                "Check for Windows updates"
+            };
+            self.draw_text_left(pixmap, "Windows Update", 12.5 * s, pad + 18.0 * s, upd_y + upd_h * 0.36, text_main);
+            self.draw_text_left(pixmap, upd_sub, 9.6 * s, pad + 18.0 * s, upd_y + upd_h * 0.70, text_dim);
+            self.draw_text_right(pixmap, "Open >", 10.5 * s, w - pad - 18.0 * s, upd_y + upd_h * 0.5, text_main);
+            targets.push(StartHitTarget { action: StartAction::PowerWindowsUpdate, rect: upd_rect });
+
+            self.draw_text_centered(
+                pixmap,
+                "Press Esc or click outside to close",
+                9.2 * s,
+                w * 0.5,
+                h - 24.0 * s,
+                text_dim,
+            );
+            return targets;
+        }
 
         let mut targets = Vec::with_capacity(apps.len() + 5);
         let sx = 22.0 * s;
@@ -1447,17 +1667,7 @@ impl BarRenderer {
             let ty = gy0 + r as f32 * (cell_h + cell_gap);
             let rect = ItemRect { x: tx, y: ty, w: cell_w, h: cell_h };
             if hovered == Some(StartAction::AppTile(idx)) {
-                if let Some(bg) = rounded_rect(tx, ty, cell_w, cell_h, 16.0 * s) {
-                    let mut p = Paint::default();
-                    p.anti_alias = true;
-                    p.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x30));
-                    pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                    let mut bp = Paint::default();
-                    bp.anti_alias = true;
-                    bp.set_color(Color::from_rgba8(0xff, 0x5f, 0xa8, 0xcc));
-                    let st = Stroke { width: 1.2 * s, ..Stroke::default() };
-                    pixmap.stroke_path(&bg, &bp, &st, Transform::identity(), None);
-                }
+                self.draw_3d_glass_button(pixmap, tx, ty, cell_w, cell_h, 16.0 * s, None, true, 1.0, s);
             }
             let icon_sz = 36.0 * s;
             self.draw_icon_or_badge(pixmap, app.name, app.icon_rgba, app.icon_w, app.icon_h, tx + (cell_w - icon_sz) * 0.5, ty + 10.0 * s, icon_sz, 16.0 * s, s);
@@ -1472,10 +1682,11 @@ impl BarRenderer {
             pixmap.fill_path(&div, &dp, FillRule::Winding, Transform::identity(), None);
         }
 
+        let power_lbl = if update_pending { "Power •" } else { "Power" };
         let actions = [
             (StartAction::Settings, "Settings"),
             (StartAction::Explorer, "Explorer"),
-            (StartAction::Lock, "Lock"),
+            (StartAction::PowerMenu, power_lbl),
             (StartAction::QuitBar, "Quit Bar"),
         ];
         let btn_gap = 10.0 * s;
@@ -1486,18 +1697,14 @@ impl BarRenderer {
             let bx = 22.0 * s + i as f32 * (btn_w + btn_gap);
             let rect = ItemRect { x: bx, y: by, w: btn_w, h: btn_h };
             let is_hov = hovered == Some(*act);
-            if let Some(bp_path) = rounded_rect(bx, by, btn_w, btn_h, btn_h * 0.5) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color(if *act == StartAction::QuitBar && is_hov {
-                    Color::from_rgba8(0xff, 0x5f, 0xa8, 0xd0)
-                } else if is_hov {
-                    Color::from_rgba8(0xff, 0xff, 0xff, 0x38)
-                } else {
-                    Color::from_rgba8(0xff, 0xff, 0xff, 0x1c)
-                });
-                pixmap.fill_path(&bp_path, &p, FillRule::Winding, Transform::identity(), None);
-            }
+            let tint = if *act == StartAction::QuitBar && is_hov {
+                Some(accent)
+            } else if *act == StartAction::PowerMenu && update_pending {
+                Some(amber)
+            } else {
+                None
+            };
+            self.draw_3d_glass_button(pixmap, bx, by, btn_w, btn_h, btn_h * 0.5, tint, is_hov, 1.0, s);
             self.draw_text_centered(pixmap, label, 11.5 * s, bx + btn_w * 0.5, by + btn_h * 0.5, text_main);
             targets.push(StartHitTarget { action: *act, rect });
         }
@@ -2468,6 +2675,142 @@ impl BarRenderer {
                     }
                 }
             }
+        }
+        targets
+    }
+
+    /// Render the hidden-tray / background apps overflow popup (`310 × 340` logical px).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tray_popup(
+        &self,
+        pixmap: &mut Pixmap,
+        apps: &[TrayAppView<'_>],
+        scroll: usize,
+        dark: bool,
+        glass_opacity: u8,
+        dpi_scale: f32,
+        hovered: Option<TrayAction>,
+    ) -> Vec<TrayHitTarget> {
+        let s = dpi_scale.clamp(1.0, 3.0);
+        self.draw_glass_sheen(pixmap, dark, false, glass_opacity, 22.0 * s, s);
+        let w = pixmap.width() as f32;
+        let h = pixmap.height() as f32;
+        let pad = 16.0 * s;
+        let inner_w = w - pad * 2.0;
+
+        let text_main = if dark { Color::from_rgba8(0xff, 0xff, 0xff, 0xff) } else { Color::from_rgba8(0x1d, 0x1a, 0x4a, 0xff) };
+        let text_dim = if dark { Color::from_rgba8(0xe0, 0xde, 0xff, 0xc8) } else { Color::from_rgba8(0x5a, 0x4f, 0xd8, 0xcc) };
+        let accent = Color::from_rgba8(0xff, 0x5f, 0xa8, 0xe8);
+        let mut targets = Vec::with_capacity(apps.len() * 2 + 1);
+
+        let hdr_y = 16.0 * s;
+        let title = if apps.is_empty() {
+            "Background Apps".to_string()
+        } else {
+            format!("Background Apps · {}", apps.len())
+        };
+        self.draw_text_left(pixmap, &title, 13.5 * s, pad, hdr_y + 13.0 * s, text_main);
+
+        let ref_rect = ItemRect { x: w - pad - 60.0 * s, y: hdr_y, w: 60.0 * s, h: 26.0 * s };
+        self.draw_pill_button_fx(pixmap, ref_rect, "Refresh", hovered == Some(TrayAction::Refresh), false, accent, text_main, 9.8 * s, 1.0, s);
+        targets.push(TrayHitTarget { action: TrayAction::Refresh, rect: ref_rect });
+
+        let y = hdr_y + 38.0 * s;
+        if let Some(div) = rounded_rect(pad, y - 6.0 * s, inner_w, 1.0 * s, 0.5) {
+            let mut dp = Paint::default();
+            dp.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x2e));
+            pixmap.fill_path(&div, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        if apps.is_empty() {
+            self.draw_text_centered(pixmap, "No hidden background apps", 11.2 * s, w * 0.5, y + 86.0 * s, text_dim);
+            return targets;
+        }
+
+        let row_h = 44.0 * s;
+        let gap = 7.0 * s;
+        let page_sz = 5usize;
+        let start = scroll.min(apps.len().saturating_sub(1));
+        for (row_pos, (actual_idx, app)) in apps.iter().enumerate().skip(start).take(page_sz).enumerate() {
+            let ry = y + row_pos as f32 * (row_h + gap);
+            if ry + row_h > h - 18.0 * s {
+                break;
+            }
+            let quit_w = 48.0 * s;
+            let quit_h = 24.0 * s;
+            let quit_rect = ItemRect {
+                x: w - pad - quit_w - 8.0 * s,
+                y: ry + (row_h - quit_h) * 0.5,
+                w: quit_w,
+                h: quit_h,
+            };
+            let open_rect = ItemRect {
+                x: pad,
+                y: ry,
+                w: (quit_rect.x - pad - 6.0 * s).max(40.0 * s),
+                h: row_h,
+            };
+            let is_open_hov = hovered == Some(TrayAction::OpenApp(actual_idx));
+            let is_quit_hov = hovered == Some(TrayAction::QuitApp(actual_idx));
+            self.draw_3d_glass_button(pixmap, pad, ry, inner_w, row_h, 14.0 * s, None, is_open_hov, 1.0, s);
+
+            let icon_sz = 26.0 * s;
+            self.draw_icon_or_badge(
+                pixmap,
+                app.name,
+                app.icon_rgba,
+                app.icon_w,
+                app.icon_h,
+                pad + 10.0 * s,
+                ry + (row_h - icon_sz) * 0.5,
+                icon_sz,
+                12.0 * s,
+                s,
+            );
+            let tx = pad + 44.0 * s;
+            self.draw_text_left(pixmap, &truncate_chars(app.name, 16), 11.8 * s, tx, ry + row_h * 0.36, text_main);
+            let sub = if app.proc_count > 1 {
+                format!("{} procs · Right-click to quit", app.proc_count)
+            } else {
+                "Open · Right-click to quit".to_string()
+            };
+            self.draw_text_left(pixmap, &sub, 8.6 * s, tx, ry + row_h * 0.72, text_dim);
+
+            self.draw_3d_glass_button(
+                pixmap,
+                quit_rect.x,
+                quit_rect.y,
+                quit_rect.w,
+                quit_rect.h,
+                quit_rect.h * 0.5,
+                if is_quit_hov { Some(accent) } else { None },
+                is_quit_hov,
+                1.0,
+                s,
+            );
+            self.draw_text_centered(
+                pixmap,
+                "Quit",
+                9.5 * s,
+                quit_rect.x + quit_rect.w * 0.5,
+                quit_rect.y + quit_rect.h * 0.5,
+                text_main,
+            );
+
+            targets.push(TrayHitTarget { action: TrayAction::QuitApp(actual_idx), rect: quit_rect });
+            targets.push(TrayHitTarget { action: TrayAction::OpenApp(actual_idx), rect: open_rect });
+        }
+
+        if apps.len() > page_sz {
+            let shown_end = (start + page_sz).min(apps.len());
+            self.draw_text_centered(
+                pixmap,
+                &format!("Scroll for more ({}-{} / {})", start + 1, shown_end, apps.len()),
+                8.6 * s,
+                w * 0.5,
+                h - 14.0 * s,
+                text_dim,
+            );
         }
         targets
     }

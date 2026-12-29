@@ -122,11 +122,13 @@ pub fn hide_windows_taskbar(reclaim_fullscreen: bool) {
 
 /// Re-assert `SW_HIDE`, disable input, and park Explorer taskbars offscreen if Windows
 /// tries to show or slide the 1-2px auto-hide strip back into view (`r.top < sh`).
-pub fn ensure_taskbar_hidden() {
+/// Returns `true` if any Explorer taskbar window had to be re-suppressed.
+pub fn ensure_taskbar_hidden() -> bool {
     let (_, sh) = primary_screen_size();
     if sh <= 0 {
-        return;
+        return false;
     }
+    let mut suppressed = false;
     for hwnd in find_taskbar_windows() {
         let mut need_suppress = unsafe { IsWindowVisible(hwnd) != 0 };
         if !need_suppress {
@@ -137,8 +139,10 @@ pub fn ensure_taskbar_hidden() {
         }
         if need_suppress {
             suppress_tray_hwnd(hwnd, sh);
+            suppressed = true;
         }
     }
+    suppressed
 }
 
 /// Restore the Windows taskbar and its original AppBar auto-hide state.

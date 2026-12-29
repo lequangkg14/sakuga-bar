@@ -41,6 +41,48 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
+pub const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+pub const WTS_SESSION_LOCK: usize = 0x7;
+pub const WTS_SESSION_UNLOCK: usize = 0x8;
+pub const WM_POWERBROADCAST: u32 = 0x0218;
+pub const PBT_APMRESUMESUSPEND: usize = 0x7;
+pub const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+
+/// Register `hwnd` to receive `WM_WTSSESSION_CHANGE` notifications (`WTS_SESSION_LOCK` / `UNLOCK`).
+pub fn register_session_notifications(hwnd: HWND) {
+    type WtsRegisterFn = unsafe extern "system" fn(HWND, u32) -> BOOL;
+    unsafe {
+        let hmod = LoadLibraryW(to_wide("wtsapi32.dll").as_ptr());
+        if !hmod.is_null() {
+            if let Some(p) = GetProcAddress(hmod, b"WTSRegisterSessionNotification\0".as_ptr()) {
+                let f: WtsRegisterFn = std::mem::transmute(p);
+                let _ = f(hwnd, 0); // NOTIFY_FOR_THIS_SESSION = 0
+            }
+        }
+    }
+}
+
+/// Unregister `hwnd` from `WM_WTSSESSION_CHANGE` notifications.
+pub fn unregister_session_notifications(hwnd: HWND) {
+    type WtsUnregisterFn = unsafe extern "system" fn(HWND) -> BOOL;
+    unsafe {
+        let hmod = LoadLibraryW(to_wide("wtsapi32.dll").as_ptr());
+        if !hmod.is_null() {
+            if let Some(p) = GetProcAddress(hmod, b"WTSUnRegisterSessionNotification\0".as_ptr()) {
+                let f: WtsUnregisterFn = std::mem::transmute(p);
+                let _ = f(hwnd);
+            }
+        }
+    }
+}
+
+/// Flush pending Desktop Window Manager composition updates so hidden thumbnails/overlays clear immediately.
+pub fn dwm_flush() {
+    unsafe {
+        let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
