@@ -49,8 +49,8 @@ use platform::window::{
 use render::{
     BarAction, BarItem, BarRenderer, BarVisibility, BtRowView, CalendarAction, CalendarHitTarget,
     ContextAction, ContextHitTarget, HitTarget, HomeAction, HomeHitTarget, HomeTab, HomeView,
-    InspectorKind, InspectorRow, ItemRect, MediaClipView, NotificationView, StartAction,
-    StartHitTarget, StartMenuItem, WifiRowView,
+    InspectorKind, InspectorRow, ItemRect, MediaClipView, NotificationView, PreviewCardHit,
+    PreviewCardView, StartAction, StartHitTarget, StartMenuItem, WifiRowView,
 };
 use tiny_skia::{Color, Pixmap};
 use vfx::FxEngine;
@@ -71,6 +71,16 @@ const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const MAX_CLIPS: usize = 5;
 
+#[derive(Clone)]
+struct WindowEntry {
+    hwnd: isize,
+    title: String,
+    is_active: bool,
+    icon_w: u32,
+    icon_h: u32,
+    icon_rgba: Option<Vec<u8>>,
+}
+
 enum SlotKind {
     Running {
         hwnd: isize,
@@ -81,6 +91,7 @@ enum SlotKind {
         icon_w: u32,
         icon_h: u32,
         icon_rgba: Option<Vec<u8>>,
+        windows: Vec<WindowEntry>,
     },
     Pinned {
         name: String,
@@ -160,6 +171,17 @@ impl SlotKind {
             SlotKind::Running { icon_w, icon_h, icon_rgba, .. } => (*icon_w, *icon_h, icon_rgba.as_deref()),
             SlotKind::Pinned { icon_w, icon_h, icon_rgba, .. } => (*icon_w, *icon_h, icon_rgba.as_deref()),
         }
+    }
+
+    fn windows(&self) -> &[WindowEntry] {
+        match self {
+            SlotKind::Running { windows, .. } => windows.as_slice(),
+            SlotKind::Pinned { .. } => &[],
+        }
+    }
+
+    fn window_count(&self) -> usize {
+        self.windows().len()
     }
 }
 
@@ -424,11 +446,12 @@ struct AppState {
     ctx_hovered: Option<ContextAction>,
     ctx_pixmap: Option<Pixmap>,
     ctx_w: u32,
-    // Live DWM hover window preview
-    preview_thumb: Option<DwmThumbnail>,
-    preview_hwnd: Option<isize>,
-    preview_close_rect: Option<ItemRect>,
-    preview_close_hovered: bool,
+    // Live DWM hover window preview (supports multi-window grouped strips)
+    preview_items: Vec<WindowEntry>,
+    preview_thumbs: Vec<Option<DwmThumbnail>>,
+    preview_hits: Vec<PreviewCardHit>,
+    preview_hovered_card: Option<usize>,
+    preview_hovered_close: Option<usize>,
     preview_pixmap: Option<Pixmap>,
     preview_w: u32,
     preview_h: u32,
@@ -708,10 +731,11 @@ fn main() {
         ctx_hovered: None,
         ctx_pixmap: None,
         ctx_w,
-        preview_thumb: None,
-        preview_hwnd: None,
-        preview_close_rect: None,
-        preview_close_hovered: false,
+        preview_items: Vec::new(),
+        preview_thumbs: Vec::new(),
+        preview_hits: Vec::new(),
+        preview_hovered_card: None,
+        preview_hovered_close: None,
         preview_pixmap: None,
         preview_w,
         preview_h,
@@ -1151,68 +1175,115 @@ impl AppState {
             self.close_preview();
             return;
         };
-        let Some(target_hwnd) = slot.hwnd() else {
+        let items: Vec<WindowEntry> = slot.windows().iter().take(6).cloned().collect();
+        if items.is_empty() {
             self.close_preview();
             return;
-        };
+        }
         if self.any_popup_open() {
             return;
         }
-        let title = slot.title().to_string();
-        let (iw, ih, ib) = slot.icon();
-        let icon_owned = ib.map(|b| b.to_vec());
+        self.layout_preview_items(items, anchor_cx);
+    }
 
-        let (sw, _) = primary_screen_size();
-        let px = (anchor_cx - self.preview_w as i32 / 2).clamp(12, (sw - self.preview_w as i32 - 12).max(12));
-        let py = (self.bar_y - self.preview_h as i32 - (10.0 * self.dpi_scale).round() as i32).max(12);
-        self.preview_win.set_pos(px, py, self.preview_w as i32, self.preview_h as i32);
-
-        if self.preview_hwnd != Some(target_hwnd) {
-            self.preview_thumb = DwmThumbnail::register(self.preview_win.hwnd(), target_hwnd as HWND);
-            self.preview_hwnd = Some(target_hwnd);
-            self.preview_close_hovered = false;
+    fn layout_preview_items(&mut self, items: Vec<WindowEntry>, anchor_cx: i32) {
+        let n = items.len();
+        if n == 0 {
+            self.close_preview();
+            return;
         }
+        let s = self.dpi_scale;
+        let (sw, _) = primary_screen_size();
+        let (total_w, total_h) = if n == 1 {
+            ((270.0 * s).round() as u32, (184.0 * s).round() as u32)
+        } else {
+            let outer = (8.0 * s).round() as i32;
+            let gap = (8.0 * s).round() as i32;
+            let max_total = (sw - 24).max(320);
+            let card_w = (((max_total - outer * 2 - gap * (n as i32 - 1)) / n as i32)
+                .min((240.0 * s).round() as i32))
+                .max((156.0 * s).round() as i32);
+            (
+                (outer * 2 + card_w * n as i32 + gap * (n as i32 - 1)) as u32,
+                (188.0 * s).round() as u32,
+            )
+        };
+        self.preview_w = total_w;
+        self.preview_h = total_h;
+        let px = (anchor_cx - total_w as i32 / 2).clamp(12, (sw - total_w as i32 - 12).max(12));
+        let py = (self.bar_y - total_h as i32 - (10.0 * s).round() as i32).max(12);
+        self.preview_win.set_pos(px, py, total_w as i32, total_h as i32);
 
-        self.render_preview_frame(&title, icon_owned.as_deref(), iw, ih);
+        let same_set = self.preview_items.len() == items.len()
+            && self
+                .preview_items
+                .iter()
+                .zip(items.iter())
+                .all(|(a, b)| a.hwnd == b.hwnd);
+        if !same_set {
+            self.preview_thumbs = items
+                .iter()
+                .map(|w| DwmThumbnail::register(self.preview_win.hwnd(), w.hwnd as HWND))
+                .collect();
+            self.preview_hovered_card = None;
+            self.preview_hovered_close = None;
+        }
+        self.preview_items = items;
+
+        self.render_preview_strip();
         self.preview_win.show();
         self.preview_win.bring_to_topmost();
-        if let Some(thumb) = &self.preview_thumb {
-            let s = self.dpi_scale;
-            thumb.update_fit(
-                (8.0 * s).round() as i32,
-                (30.0 * s).round() as i32,
-                self.preview_w as i32 - (8.0 * s).round() as i32,
-                self.preview_h as i32 - (8.0 * s).round() as i32,
-            );
+        for (thumb_opt, hit) in self.preview_thumbs.iter().zip(self.preview_hits.iter()) {
+            if let Some(thumb) = thumb_opt {
+                thumb.update_fit(
+                    hit.thumb_rect.x.round() as i32,
+                    hit.thumb_rect.y.round() as i32,
+                    (hit.thumb_rect.x + hit.thumb_rect.w).round() as i32,
+                    (hit.thumb_rect.y + hit.thumb_rect.h).round() as i32,
+                );
+            }
         }
     }
 
-    fn render_preview_frame(&mut self, title: &str, icon_rgba: Option<&[u8]>, icon_w: u32, icon_h: u32) {
-        let needs_new = self.preview_pixmap.as_ref().map(|p| p.width() != self.preview_w || p.height() != self.preview_h).unwrap_or(true);
+    fn render_preview_strip(&mut self) {
+        let needs_new = self
+            .preview_pixmap
+            .as_ref()
+            .map(|p| p.width() != self.preview_w || p.height() != self.preview_h)
+            .unwrap_or(true);
         if needs_new {
             self.preview_pixmap = Pixmap::new(self.preview_w, self.preview_h);
         }
         let Some(pixmap) = self.preview_pixmap.as_mut() else { return; };
-        let hit = self.renderer.draw_preview_frame(
+        let views: Vec<PreviewCardView<'_>> = self
+            .preview_items
+            .iter()
+            .map(|w| PreviewCardView {
+                title: &w.title,
+                is_active: w.is_active,
+                icon_w: w.icon_w,
+                icon_h: w.icon_h,
+                icon_rgba: w.icon_rgba.as_deref(),
+            })
+            .collect();
+        self.preview_hits = self.renderer.draw_preview_strip(
             pixmap,
-            title,
-            icon_rgba,
-            icon_w,
-            icon_h,
+            &views,
             self.cfg.is_dark(),
             self.cfg.glass_opacity,
             self.dpi_scale,
-            self.preview_close_hovered,
+            self.preview_hovered_card,
+            self.preview_hovered_close,
         );
-        self.preview_close_rect = Some(hit.close_rect);
         self.preview_win.update_rgba(pixmap.data(), pixmap.width(), pixmap.height());
     }
 
     fn close_preview(&mut self) {
-        self.preview_thumb = None;
-        self.preview_hwnd = None;
-        self.preview_close_rect = None;
-        self.preview_close_hovered = false;
+        self.preview_thumbs.clear();
+        self.preview_items.clear();
+        self.preview_hits.clear();
+        self.preview_hovered_card = None;
+        self.preview_hovered_close = None;
         self.preview_leave_at = None;
         self.preview_win.hide();
         self.preview_win.release_buffer();
@@ -1284,17 +1355,30 @@ impl AppState {
             }
         }
 
-        let mut grouped: Vec<AppWindow> = Vec::with_capacity(running.len());
+        struct GroupedApp {
+            primary: AppWindow,
+            windows: Vec<WindowEntry>,
+        }
+        let mut grouped: Vec<GroupedApp> = Vec::with_capacity(running.len());
         for w in running {
+            let entry = WindowEntry {
+                hwnd: w.hwnd,
+                title: w.title.clone(),
+                is_active: w.is_active,
+                icon_w: w.icon_w,
+                icon_h: w.icon_h,
+                icon_rgba: w.icon_rgba.clone(),
+            };
             if !w.exe_name.is_empty() {
-                if let Some(existing) = grouped.iter_mut().find(|g| g.exe_name == w.exe_name) {
-                    if w.is_active && !existing.is_active {
-                        *existing = w;
+                if let Some(existing) = grouped.iter_mut().find(|g| g.primary.exe_name == w.exe_name) {
+                    if w.is_active && !existing.primary.is_active {
+                        existing.primary = w;
                     }
+                    existing.windows.push(entry);
                     continue;
                 }
             }
-            grouped.push(w);
+            grouped.push(GroupedApp { primary: w, windows: vec![entry] });
         }
 
         let active_pinned: Vec<&PinnedApp> = self
@@ -1316,14 +1400,15 @@ impl AppState {
             let clean_pname = strip_zw(&p.name).to_lowercase();
             let match_idx = grouped.iter().enumerate().position(|(i, g)| {
                 if used_group[i] { return false; }
-                if !p.target_exe.is_empty() && !g.exe_name.is_empty() && p.target_exe == g.exe_name {
+                if !p.target_exe.is_empty() && !g.primary.exe_name.is_empty() && p.target_exe == g.primary.exe_name {
                     return true;
                 }
-                strip_zw(&g.title).to_lowercase().contains(&clean_pname)
+                strip_zw(&g.primary.title).to_lowercase().contains(&clean_pname)
             });
             if let Some(gi) = match_idx {
                 used_group[gi] = true;
-                let w = &grouped[gi];
+                let g = &grouped[gi];
+                let w = &g.primary;
                 new_slots.push(SlotKind::Running {
                     hwnd: w.hwnd,
                     title: w.title.clone(),
@@ -1333,6 +1418,7 @@ impl AppState {
                     icon_w: if p.icon_rgba.is_some() { p.icon_w } else { w.icon_w },
                     icon_h: if p.icon_rgba.is_some() { p.icon_h } else { w.icon_h },
                     icon_rgba: p.icon_rgba.clone().or_else(|| w.icon_rgba.clone()),
+                    windows: g.windows.clone(),
                 });
             } else {
                 new_slots.push(SlotKind::Pinned {
@@ -1345,8 +1431,9 @@ impl AppState {
                 });
             }
         }
-        for (i, w) in grouped.into_iter().enumerate() {
+        for (i, g) in grouped.into_iter().enumerate() {
             if !used_group[i] {
+                let w = g.primary;
                 let k = if !w.exe_name.is_empty() {
                     w.exe_name.to_lowercase()
                 } else {
@@ -1362,6 +1449,7 @@ impl AppState {
                     icon_w: w.icon_w,
                     icon_h: w.icon_h,
                     icon_rgba: w.icon_rgba,
+                    windows: g.windows,
                 });
             }
         }
@@ -1563,6 +1651,7 @@ impl AppState {
                     icon_w: iw,
                     icon_h: ih,
                     icon_rgba: ib,
+                    window_count: sl.window_count(),
                 }
             }).collect();
             self.apps_targets = self.renderer.draw_apps_surface(
@@ -2304,8 +2393,16 @@ impl AppState {
                     self.fx.spawn_click_impact(ox, oy, s, "zubaan");
                 }
                 match self.slots.get(idx) {
-                    Some(SlotKind::Running { hwnd: target_hwnd, .. }) => {
-                        let target_hwnd = *target_hwnd;
+                    Some(SlotKind::Running { hwnd: target_hwnd, windows, .. }) => {
+                        let target_hwnd = if windows.len() > 1 {
+                            if let Some(pos) = windows.iter().position(|w| w.is_active) {
+                                windows[(pos + 1) % windows.len()].hwnd
+                            } else {
+                                *target_hwnd
+                            }
+                        } else {
+                            *target_hwnd
+                        };
                         if self.cfg.vfx_enabled {
                             if let Some(prev_hwnd) = self.last_active_hwnd {
                                 if prev_hwnd != target_hwnd {
@@ -3414,17 +3511,12 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
-                        let hov = st.preview_close_rect.map(|r| r.contains(lx, ly)).unwrap_or(false);
-                        if hov != st.preview_close_hovered {
-                            st.preview_close_hovered = hov;
-                            if let Some(ph) = st.preview_hwnd {
-                                if let Some(slot) = st.slots.iter().find(|sl| sl.hwnd() == Some(ph)) {
-                                    let title = slot.title().to_string();
-                                    let (iw, ih, ib) = slot.icon();
-                                    let icon_owned = ib.map(|b| b.to_vec());
-                                    st.render_preview_frame(&title, icon_owned.as_deref(), iw, ih);
-                                }
-                            }
+                        let hov_card = st.preview_hits.iter().position(|h| h.card_rect.contains(lx, ly));
+                        let hov_close = st.preview_hits.iter().position(|h| h.close_rect.contains(lx, ly));
+                        if hov_card != st.preview_hovered_card || hov_close != st.preview_hovered_close {
+                            st.preview_hovered_card = hov_card;
+                            st.preview_hovered_close = hov_close;
+                            st.render_preview_strip();
                         }
                     }
                 }
@@ -3438,13 +3530,22 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             let act = STATE.with(|s| {
                 let Ok(mut g) = s.try_borrow_mut() else { return None; };
                 let st = g.as_mut()?;
-                let ph = st.preview_hwnd?;
-                let hit_close = st.preview_close_rect.map(|r| r.contains(lx, ly)).unwrap_or(false);
-                st.close_preview();
+                let hit_idx = st.preview_hits.iter().position(|h| h.card_rect.contains(lx, ly))?;
+                let hit_close = st.preview_hits[hit_idx].close_rect.contains(lx, ly);
+                let target_hwnd = st.preview_items.get(hit_idx)?.hwnd;
                 if hit_close {
-                    Some(PrevAct::Close(ph))
+                    let mut remaining = st.preview_items.clone();
+                    remaining.remove(hit_idx);
+                    if remaining.is_empty() {
+                        st.close_preview();
+                    } else {
+                        let anchor_cx = st.preview_win.x() + st.preview_w as i32 / 2;
+                        st.layout_preview_items(remaining, anchor_cx);
+                    }
+                    Some(PrevAct::Close(target_hwnd))
                 } else {
-                    Some(PrevAct::Activate(ph))
+                    st.close_preview();
+                    Some(PrevAct::Activate(target_hwnd))
                 }
             });
             match act {

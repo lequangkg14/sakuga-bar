@@ -16,6 +16,7 @@ pub struct BarItem<'a> {
     pub icon_w: u32,
     pub icon_h: u32,
     pub icon_rgba: Option<&'a [u8]>,
+    pub window_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,9 +204,19 @@ pub struct ContextHitTarget {
     pub rect: ItemRect,
 }
 
+pub struct PreviewCardView<'a> {
+    pub title: &'a str,
+    pub is_active: bool,
+    pub icon_w: u32,
+    pub icon_h: u32,
+    pub icon_rgba: Option<&'a [u8]>,
+}
+
 #[derive(Debug, Clone, Copy)]
-pub struct PreviewHitTarget {
+pub struct PreviewCardHit {
+    pub card_rect: ItemRect,
     pub close_rect: ItemRect,
+    pub thumb_rect: ItemRect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -513,6 +524,413 @@ impl BarRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_3d_slot_bubble(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        intensity: f32,
+        subtle_active: bool,
+        dark: bool,
+        s: f32,
+    ) {
+        if intensity <= 0.01 || w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let t = intensity.clamp(0.0, 1.0);
+        let rr = r.min(w * 0.5).min(h * 0.5).max(1.0);
+        let sa = |v: u8| ((v as f32 * t).round().clamp(0.0, 255.0)) as u8;
+
+        // 1. Tight 3D drop shadow strictly inside the parent pill.
+        let shadow_layers: [(f32, f32, u8); 3] = [
+            (0.15, 0.9, 0x2a),
+            (0.55, 1.5, 0x1a),
+            (1.0, 2.0, 0x0c),
+        ];
+        for (exp, dy, a) in shadow_layers {
+            let ex = exp * s;
+            let sx = x - ex;
+            let sy = y + dy * s;
+            let sw = w + ex * 2.0;
+            let sh = h;
+            if let Some(sp) = rounded_rect(sx, sy, sw, sh, (rr + ex * 0.4).min(sh * 0.5)) {
+                let mut sp_paint = Paint::default();
+                sp_paint.anti_alias = true;
+                sp_paint.set_color(Color::from_rgba8(0x04, 0x07, 0x12, sa(a)));
+                pixmap.fill_path(&sp, &sp_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        let Some(bubble) = rounded_rect(x, y, w, h, rr) else {
+            return;
+        };
+
+        // 2. Translucent 3D glass cushion fill.
+        if let Some(bg) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            if dark {
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, sa(0x34))),
+                    GradientStop::new(0.48, Color::from_rgba8(0xba, 0xe6, 0xfd, sa(0x16))),
+                    GradientStop::new(1.0, Color::from_rgba8(0xc0, 0x84, 0xfc, sa(0x22))),
+                ]
+            } else {
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, sa(0x64))),
+                    GradientStop::new(0.50, Color::from_rgba8(0xd8, 0xb4, 0xfe, sa(0x2c))),
+                    GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, sa(0x32))),
+                ]
+            },
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.shader = bg;
+            pixmap.fill_path(&bubble, &p, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 3. Iridescent top-right radial bloom (sakura-pink -> sky-cyan).
+        let hrad = (w * 0.68).max(h * 0.78);
+        let hpt = Point::from_xy(x + w * 0.78, y + h * 0.18);
+        if let Some(rg) = RadialGradient::new(
+            hpt,
+            hpt,
+            hrad,
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xf9, 0xa8, 0xd4, sa(0x42))),
+                GradientStop::new(0.52, Color::from_rgba8(0x7d, 0xd3, 0xfc, sa(0x22))),
+                GradientStop::new(1.0, Color::from_rgba8(0x7d, 0xd3, 0xfc, 0x00)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut hp = Paint::default();
+            hp.anti_alias = true;
+            hp.shader = rg;
+            pixmap.fill_path(&bubble, &hp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 4. Upper convex 3D glass dome highlight.
+        let dome_w = (w - 2.4 * s).max(2.0);
+        let dome_h = (h * 0.46).max(2.0);
+        let dome_r = (rr - 1.0 * s).max(1.0).min(dome_h * 0.5).min(dome_w * 0.5);
+        if let Some(dome) = rounded_rect(x + 1.2 * s, y + 1.0 * s, dome_w, dome_h, dome_r) {
+            if let Some(dg) = LinearGradient::new(
+                Point::from_xy(x, y + 1.0 * s),
+                Point::from_xy(x, y + 1.0 * s + dome_h),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, sa(0x48))),
+                    GradientStop::new(1.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x00)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut dp = Paint::default();
+                dp.anti_alias = true;
+                dp.shader = dg;
+                pixmap.fill_path(&dome, &dp, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        // 5. Inner frosted bevel stroke.
+        let inset = 1.0 * s;
+        let iw = (w - inset * 2.0).max(2.0);
+        let ih = (h - inset * 2.0).max(2.0);
+        let ir = (rr - inset).max(1.0).min(iw * 0.5).min(ih * 0.5);
+        if let Some(in_path) = rounded_rect(x + inset, y + inset, iw, ih, ir) {
+            let mut bp = Paint::default();
+            bp.anti_alias = true;
+            if let Some(bg) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x + w, y + h),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, sa(0x56))),
+                    GradientStop::new(0.5, Color::from_rgba8(0xba, 0xe6, 0xfd, sa(0x20))),
+                    GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, sa(0x42))),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                bp.shader = bg;
+            }
+            let st = Stroke { width: 1.45 * s, ..Stroke::default() };
+            pixmap.stroke_path(&in_path, &bp, &st, Transform::identity(), None);
+        }
+
+        // 6. Directional specular rim glints.
+        let glints: [(f32, f32, f32, (u8, u8, u8), u8); 2] = [
+            (x + w * 0.28, y + 0.8 * s, (w * 0.36).max(12.0 * s), (0xff, 0xff, 0xff), sa(0xe6)),
+            (x + w * 0.72, y + h - 0.8 * s, (w * 0.32).max(10.0 * s), (0x99, 0xf6, 0xe4), sa(0xb4)),
+        ];
+        for (gx, gy, gr, rgb, ga) in glints {
+            let pt = Point::from_xy(gx, gy);
+            if let Some(gg) = RadialGradient::new(
+                pt,
+                pt,
+                gr,
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(rgb.0, rgb.1, rgb.2, ga)),
+                    GradientStop::new(0.45, Color::from_rgba8(rgb.0, rgb.1, rgb.2, ga / 4)),
+                    GradientStop::new(1.0, Color::from_rgba8(rgb.0, rgb.1, rgb.2, 0x00)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut gp = Paint::default();
+                gp.anti_alias = true;
+                gp.shader = gg;
+                let st = Stroke { width: 1.45 * s, ..Stroke::default() };
+                pixmap.stroke_path(&bubble, &gp, &st, Transform::identity(), None);
+            }
+        }
+
+        // 7. Razor-thin iridescent outer crystal rim.
+        let mut rp = Paint::default();
+        rp.anti_alias = true;
+        if let Some(rim_grad) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w, y + h),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, sa(if subtle_active { 0xc8 } else { 0xee }))),
+                GradientStop::new(0.48, Color::from_rgba8(0xc0, 0x84, 0xfc, sa(if subtle_active { 0x92 } else { 0xd8 }))),
+                GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, sa(if subtle_active { 0xaa } else { 0xee }))),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            rp.shader = rim_grad;
+        }
+        let rim = Stroke {
+            width: (if subtle_active { 0.95 } else { 1.05 }) * s,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&bubble, &rp, &rim, Transform::identity(), None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_3d_glass_button(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        tint: Option<Color>,
+        hovered: bool,
+        hover_anim: f32,
+        s: f32,
+    ) {
+        if w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let fx = if hovered { hover_anim.clamp(0.0, 1.25) } else { 0.0 };
+        let ht = fx.min(1.0);
+        let rr = r.min(w * 0.5).min(h * 0.5).max(1.0);
+        let mix_u8 = |a: u8, b: u8, t: f32| -> u8 {
+            ((a as f32 * (1.0 - t) + b as f32 * t).round().clamp(0.0, 255.0)) as u8
+        };
+
+        // 1. Tight 3D drop shadow underneath (stays tight to exact footprint).
+        let shadow_layers: [(f32, f32, u8); 3] = [
+            (0.1, 0.9, if hovered { 0x30 } else { 0x24 }),
+            (0.4, 1.5, if hovered { 0x1e } else { 0x16 }),
+            (0.8, 2.1, if hovered { 0x0f } else { 0x0a }),
+        ];
+        for (exp, dy, a) in shadow_layers {
+            let ex = exp * s;
+            let sx = x - ex;
+            let sy = y + dy * s;
+            let sw = w + ex * 2.0;
+            let sh = h;
+            if let Some(sp) = rounded_rect(sx, sy, sw, sh, (rr + ex * 0.35).min(sh * 0.5)) {
+                let mut sp_paint = Paint::default();
+                sp_paint.anti_alias = true;
+                sp_paint.set_color(Color::from_rgba8(0x04, 0x07, 0x12, a));
+                pixmap.fill_path(&sp, &sp_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        let Some(pill) = rounded_rect(x, y, w, h, rr) else {
+            return;
+        };
+
+        // 2. Translucent smoked-glass or jewel-tinted glass body.
+        let body_stops = if let Some(c) = tint {
+            let tr = (c.red() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tg = (c.green() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tb = (c.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let top_a = mix_u8(0x8c, 0xb2, ht);
+            let mid_a = mix_u8(0x72, 0x98, ht);
+            let bot_a = mix_u8(0x84, 0xa8, ht);
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(mix_u8(tr, 0xff, 0.24), mix_u8(tg, 0xff, 0.24), mix_u8(tb, 0xff, 0.24), top_a)),
+                GradientStop::new(0.50, Color::from_rgba8(tr, tg, tb, mid_a)),
+                GradientStop::new(1.0, Color::from_rgba8(mix_u8(tr, 0x0e, 0.26), mix_u8(tg, 0x14, 0.26), mix_u8(tb, 0x24, 0.26), bot_a)),
+            ]
+        } else {
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, mix_u8(0x26, 0x3a, ht))),
+                GradientStop::new(0.50, Color::from_rgba8(0xba, 0xe6, 0xfd, mix_u8(0x10, 0x1e, ht))),
+                GradientStop::new(1.0, Color::from_rgba8(0x14, 0x1c, 0x32, mix_u8(0x24, 0x2c, ht))),
+            ]
+        };
+        if let Some(bg) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            body_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.shader = bg;
+            pixmap.fill_path(&pill, &p, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 3. Iridescent 3D radial bloom (sakura-pink -> sky-cyan).
+        let hrad = (w * 0.62).max(h * 0.90).max(16.0 * s);
+        let hpt = Point::from_xy(x + w * 0.78, y + h * 0.18);
+        if let Some(rg) = RadialGradient::new(
+            hpt,
+            hpt,
+            hrad,
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xf9, 0xa8, 0xd4, mix_u8(0x16, 0x44, ht))),
+                GradientStop::new(0.52, Color::from_rgba8(0x7d, 0xd3, 0xfc, mix_u8(0x0a, 0x22, ht))),
+                GradientStop::new(1.0, Color::from_rgba8(0x7d, 0xd3, 0xfc, 0x00)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut hp = Paint::default();
+            hp.anti_alias = true;
+            hp.shader = rg;
+            pixmap.fill_path(&pill, &hp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 4. Upper convex 3D glass dome highlight.
+        let dome_w = (w - 2.4 * s).max(2.0);
+        let dome_h = (h * 0.45).max(2.0);
+        let dome_r = (rr - 1.0 * s).max(1.0).min(dome_h * 0.5).min(dome_w * 0.5);
+        if let Some(dome) = rounded_rect(x + 1.2 * s, y + 1.0 * s, dome_w, dome_h, dome_r) {
+            if let Some(dg) = LinearGradient::new(
+                Point::from_xy(x, y + 1.0 * s),
+                Point::from_xy(x, y + 1.0 * s + dome_h),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, mix_u8(0x3a, 0x52, ht))),
+                    GradientStop::new(1.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x00)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut dp = Paint::default();
+                dp.anti_alias = true;
+                dp.shader = dg;
+                pixmap.fill_path(&dome, &dp, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        // 5. Inner frosted 3D bevel stroke.
+        let inset = 1.0 * s;
+        let iw = (w - inset * 2.0).max(2.0);
+        let ih = (h - inset * 2.0).max(2.0);
+        let ir = (rr - inset).max(1.0).min(iw * 0.5).min(ih * 0.5);
+        if let Some(in_path) = rounded_rect(x + inset, y + inset, iw, ih, ir) {
+            let ba = mix_u8(0x3c, 0x64, ht);
+            let mut bp = Paint::default();
+            bp.anti_alias = true;
+            if let Some(bg) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x + w, y + h),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, ba)),
+                    GradientStop::new(0.5, Color::from_rgba8(0xba, 0xe6, 0xfd, ba / 2)),
+                    GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, ba.saturating_sub(0x0c))),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                bp.shader = bg;
+            }
+            let st = Stroke { width: 1.35 * s, ..Stroke::default() };
+            pixmap.stroke_path(&in_path, &bp, &st, Transform::identity(), None);
+        }
+
+        // 6. Directional specular rim glints.
+        let glints: [(f32, f32, f32, (u8, u8, u8), u8); 2] = [
+            (x + w * 0.26, y + 0.8 * s, (w * 0.30).max(14.0 * s).min(64.0 * s), (0xff, 0xff, 0xff), mix_u8(0x74, 0xec, ht)),
+            (x + w * 0.74, y + h - 0.8 * s, (w * 0.26).max(12.0 * s).min(56.0 * s), (0x99, 0xf6, 0xe4), mix_u8(0x52, 0xbc, ht)),
+        ];
+        for (gx, gy, gr, rgb, ga) in glints {
+            let pt = Point::from_xy(gx, gy);
+            if let Some(gg) = RadialGradient::new(
+                pt,
+                pt,
+                gr,
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(rgb.0, rgb.1, rgb.2, ga)),
+                    GradientStop::new(0.45, Color::from_rgba8(rgb.0, rgb.1, rgb.2, ga / 4)),
+                    GradientStop::new(1.0, Color::from_rgba8(rgb.0, rgb.1, rgb.2, 0x00)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut gp = Paint::default();
+                gp.anti_alias = true;
+                gp.shader = gg;
+                let st = Stroke { width: 1.4 * s, ..Stroke::default() };
+                pixmap.stroke_path(&pill, &gp, &st, Transform::identity(), None);
+            }
+        }
+
+        // 7. Razor-thin outer crystal hairline rim.
+        let mut rp = Paint::default();
+        rp.anti_alias = true;
+        let rim_stops = if hovered {
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, 0xf2)),
+                GradientStop::new(0.48, Color::from_rgba8(0xc0, 0x84, 0xfc, 0xdc)),
+                GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, 0xf2)),
+            ]
+        } else if let Some(c) = tint {
+            let tr = (c.red() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tg = (c.green() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tb = (c.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x9a)),
+                GradientStop::new(0.50, Color::from_rgba8(tr, tg, tb, 0x78)),
+                GradientStop::new(1.0, Color::from_rgba8(0xe0, 0xf2, 0xfe, 0x86)),
+            ]
+        } else {
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x7a)),
+                GradientStop::new(0.50, Color::from_rgba8(0xba, 0xe6, 0xfd, 0x3a)),
+                GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, 0x62)),
+            ]
+        };
+        if let Some(rim_grad) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w, y + h),
+            rim_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            rp.shader = rim_grad;
+        }
+        let rim = Stroke {
+            width: (if hovered { 1.1 } else { 0.9 }) * s,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&pill, &rp, &rim, Transform::identity(), None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_metric_surface(
         &self,
         pixmap: &mut Pixmap,
@@ -716,14 +1134,13 @@ impl BarRenderer {
 
         let start_rect = ItemRect { x: ax, y: ay, w: slot, h: slot };
         if hovered_start {
-            if let Some(bg) = rounded_rect(ax, ay, slot, slot, slot * 0.5) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x38));
-                pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-            }
+            let pad = 1.0 * s;
+            let d = (slot - pad * 2.0).max(16.0);
+            self.draw_3d_slot_bubble(pixmap, ax + pad, ay + pad, d, d, d * 0.5, 1.0, false, dark, s);
         }
-        self.draw_start_glyph(pixmap, ax + slot * 0.5, ay + slot * 0.5, slot * 0.44, s, dark);
+        let start_glyph_sz = slot * 0.44 * if hovered_start { 1.08 } else { 1.0 };
+        let start_glyph_dy = if hovered_start { -0.8 * s } else { 0.0 };
+        self.draw_start_glyph(pixmap, ax + slot * 0.5, ay + slot * 0.5 + start_glyph_dy, start_glyph_sz, s, dark);
         targets.push(HitTarget { action: BarAction::StartButton, rect: start_rect });
         ax += slot + 6.0 * s;
 
@@ -746,30 +1163,43 @@ impl BarRenderer {
             }
             let rect = ItemRect { x: ax, y: ay, w: slot, h: slot };
             let (cx, cy) = rect.center();
-            let sc = item.scale.clamp(0.75, 1.32);
-            let bw = rect.w * sc;
-            let bh = rect.h * sc;
-            let bx = cx - bw * 0.5;
-            let by = cy - bh * 0.5 - if item.is_hovered { 2.0 * s } else { 0.0 };
+            let sc = item.scale.clamp(0.85, 1.24);
+            let hover_t = ((sc - 1.0) / 0.15).clamp(0.0, 1.0);
+            let bubble_intensity = if item.is_hovered {
+                (0.45 + 0.55 * hover_t).clamp(0.0, 1.0)
+            } else if item.is_active {
+                0.52_f32.max(hover_t * 0.85)
+            } else {
+                hover_t * 0.85
+            };
 
-            if item.is_active || item.is_hovered {
-                if let Some(slot_bg) = rounded_rect(bx, by, bw, bh, 12.0 * s) {
-                    let mut p = Paint::default();
-                    p.anti_alias = true;
-                    p.set_color(if item.is_active {
-                        Color::from_rgba8(0xff, 0xff, 0xff, 0x38)
-                    } else if dark {
-                        Color::from_rgba8(0xff, 0xff, 0xff, 0x28)
-                    } else {
-                        Color::from_rgba8(0xb8, 0xb3, 0xff, 0x55)
-                    });
-                    pixmap.fill_path(&slot_bg, &p, FillRule::Winding, Transform::identity(), None);
-                }
+            let safe_pad = 3.0 * s;
+            let max_bh = (rh - safe_pad * 2.0).max(20.0 * s);
+            let bub_h = (slot + 2.0 * s * hover_t).min(max_bh);
+            let bub_w = (slot + 3.0 * s * hover_t).min(slot + slot_gap - 1.5 * s);
+            let bub_x = (cx - bub_w * 0.5).clamp(px + safe_pad, px + rw - safe_pad - bub_w);
+            let bub_y = (cy - bub_h * 0.5).clamp(py + safe_pad, py + rh - safe_pad - bub_h);
+            let bub_r = (bub_h * 0.34).min(12.0 * s);
+
+            if bubble_intensity > 0.02 {
+                self.draw_3d_slot_bubble(
+                    pixmap,
+                    bub_x,
+                    bub_y,
+                    bub_w,
+                    bub_h,
+                    bub_r,
+                    bubble_intensity,
+                    item.is_active && !item.is_hovered,
+                    dark,
+                    s,
+                );
             }
 
-            let icon_draw_size = (bw * 0.62).max(16.0);
+            let icon_sc = sc.clamp(0.88, 1.13);
+            let icon_draw_size = (slot * 0.60 * icon_sc).min(bub_h - 8.0 * s).max(16.0);
             let ix = cx - icon_draw_size * 0.5;
-            let iy = by + (bh - icon_draw_size) * 0.5 - 1.5 * s;
+            let iy = (bub_y + (bub_h - icon_draw_size) * 0.5 - 1.2 * s * hover_t - 0.8 * s).max(py + 4.0 * s);
             self.draw_icon_or_badge(
                 pixmap,
                 item.title,
@@ -779,7 +1209,7 @@ impl BarRenderer {
                 ix,
                 iy,
                 icon_draw_size,
-                14.0 * s * sc,
+                14.0 * s * icon_sc,
                 s,
             );
 
@@ -811,18 +1241,36 @@ impl BarRenderer {
                     pixmap.fill_path(&ind, &ip, FillRule::Winding, Transform::identity(), None);
                 }
             } else if item.is_running {
-                // Subtle glowing crystal pearl dot instead of chunky dash.
-                if let Some(glow) = circle(cx, ind_cy, 3.6 * s) {
-                    let mut gp = Paint::default();
-                    gp.anti_alias = true;
-                    gp.set_color(Color::from_rgba8(0xba, 0xe6, 0xfd, 0x34));
-                    pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
-                }
-                if let Some(dot) = circle(cx, ind_cy, 1.9 * s) {
-                    let mut dp = Paint::default();
-                    dp.anti_alias = true;
-                    dp.set_color(Color::from_rgba8(0xdf, 0xf0, 0xff, 0xee));
-                    pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+                if item.window_count > 1 {
+                    // Twin pearl dots indicate multiple grouped windows under this icon.
+                    for ox in [-3.1 * s, 3.1 * s] {
+                        if let Some(glow) = circle(cx + ox, ind_cy, 3.2 * s) {
+                            let mut gp = Paint::default();
+                            gp.anti_alias = true;
+                            gp.set_color(Color::from_rgba8(0xba, 0xe6, 0xfd, 0x38));
+                            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+                        }
+                        if let Some(dot) = circle(cx + ox, ind_cy, 1.8 * s) {
+                            let mut dp = Paint::default();
+                            dp.anti_alias = true;
+                            dp.set_color(Color::from_rgba8(0xdf, 0xf0, 0xff, 0xf2));
+                            pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                } else {
+                    // Subtle glowing crystal pearl dot for a single running window.
+                    if let Some(glow) = circle(cx, ind_cy, 3.6 * s) {
+                        let mut gp = Paint::default();
+                        gp.anti_alias = true;
+                        gp.set_color(Color::from_rgba8(0xba, 0xe6, 0xfd, 0x34));
+                        pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+                    }
+                    if let Some(dot) = circle(cx, ind_cy, 1.9 * s) {
+                        let mut dp = Paint::default();
+                        dp.anti_alias = true;
+                        dp.set_color(Color::from_rgba8(0xdf, 0xf0, 0xff, 0xee));
+                        pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+                    }
                 }
             }
 
@@ -881,12 +1329,7 @@ impl BarRenderer {
             h: (rh - 8.0 * s).max(16.0),
         };
         if hovered_calendar {
-            if let Some(bg) = rounded_rect(cal_rect.x, cal_rect.y, cal_rect.w, cal_rect.h, cal_rect.h * 0.5) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x24));
-                pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-            }
+            self.draw_3d_slot_bubble(pixmap, cal_rect.x, cal_rect.y, cal_rect.w, cal_rect.h, cal_rect.h * 0.5, 0.92, false, dark, s);
         }
 
         let clock_cx = cal_rect.x + cal_rect.w * 0.5;
@@ -908,12 +1351,7 @@ impl BarRenderer {
             h: (rh - 8.0 * s).max(16.0),
         };
         if hovered_tray {
-            if let Some(bg) = rounded_rect(tray_rect.x, tray_rect.y, tray_rect.w, tray_rect.h, tray_rect.h * 0.5) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x24));
-                pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-            }
+            self.draw_3d_slot_bubble(pixmap, tray_rect.x, tray_rect.y, tray_rect.w, tray_rect.h, tray_rect.h * 0.5, 0.92, false, dark, s);
         }
 
         let cy = py + rh * 0.5 + dy * 0.5;
@@ -1151,18 +1589,18 @@ impl BarRenderer {
                         }
                         let rect = ItemRect { x: pad, y: ry, w: inner_w, h: row_h };
                         let is_hov = hovered == Some(HomeAction::WifiSelect(actual_idx));
-                        if let Some(bg) = rounded_rect(pad, ry, inner_w, row_h, 14.0 * s) {
-                            let mut p = Paint::default();
-                            p.anti_alias = true;
-                            p.set_color(if net.connected {
-                                Color::from_rgba8(0x5a, 0x4f, 0xd8, 0x72)
-                            } else if is_hov {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x30)
-                            } else {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x18)
-                            });
-                            pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                        }
+                        self.draw_3d_glass_button(
+                            pixmap,
+                            pad,
+                            ry,
+                            inner_w,
+                            row_h,
+                            14.0 * s,
+                            if net.connected { Some(indigo) } else { None },
+                            is_hov,
+                            hfx,
+                            s,
+                        );
                         self.draw_text_left(pixmap, &truncate_chars(net.ssid, 26), 12.2 * s, pad + 14.0 * s, ry + row_h * 0.36, text_main);
                         let status = if net.connected {
                             format!("Connected  •  {}%", net.signal_pct)
@@ -1212,16 +1650,18 @@ impl BarRenderer {
                     let gap = 8.0 * s;
                     for (i, dev) in bt_devices.iter().take(7).enumerate() {
                         let ry = y + i as f32 * (row_h + gap);
-                        if let Some(bg) = rounded_rect(pad, ry, inner_w, row_h, 14.0 * s) {
-                            let mut p = Paint::default();
-                            p.anti_alias = true;
-                            p.set_color(if dev.connected {
-                                Color::from_rgba8(0x5a, 0x4f, 0xd8, 0x72)
-                            } else {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x18)
-                            });
-                            pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                        }
+                        self.draw_3d_glass_button(
+                            pixmap,
+                            pad,
+                            ry,
+                            inner_w,
+                            row_h,
+                            14.0 * s,
+                            if dev.connected { Some(indigo) } else { None },
+                            false,
+                            0.0,
+                            s,
+                        );
                         self.draw_text_left(pixmap, &truncate_chars(dev.name, 28), 12.5 * s, pad + 14.0 * s, ry + row_h * 0.36, text_main);
                         let sub = if dev.connected { "Connected" } else { "Paired" };
                         self.draw_text_left(pixmap, sub, 10.0 * s, pad + 14.0 * s, ry + row_h * 0.72, if dev.connected { accent } else { text_dim });
@@ -1392,27 +1832,18 @@ impl BarRenderer {
                     let rect = ItemRect { x: bx, y: by, w: card_w, h: card_h };
                     let act = HomeAction::ToggleItem(*id);
                     let is_hov = hovered == Some(act);
-                    if let Some(bg) = rounded_rect(bx, by, card_w, card_h, 14.0 * s) {
-                        let mut p = Paint::default();
-                        p.anti_alias = true;
-                        p.set_color(if *on {
-                            Color::from_rgba8(0x5a, 0x4f, 0xd8, if is_hov { 0x7c } else { 0x5c })
-                        } else if is_hov {
-                            Color::from_rgba8(0xff, 0xff, 0xff, 0x26)
-                        } else {
-                            Color::from_rgba8(0xff, 0xff, 0xff, 0x14)
-                        });
-                        pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                        let mut bp = Paint::default();
-                        bp.anti_alias = true;
-                        bp.set_color(if *on {
-                            Color::from_rgba8(0xc0, 0x84, 0xfc, 0x7a)
-                        } else {
-                            Color::from_rgba8(0xff, 0xff, 0xff, 0x24)
-                        });
-                        let st = Stroke { width: 1.0 * s, ..Stroke::default() };
-                        pixmap.stroke_path(&bg, &bp, &st, Transform::identity(), None);
-                    }
+                    self.draw_3d_glass_button(
+                        pixmap,
+                        bx,
+                        by,
+                        card_w,
+                        card_h,
+                        14.0 * s,
+                        if *on { Some(indigo) } else { None },
+                        is_hov,
+                        hfx,
+                        s,
+                    );
                     if let Some(dot) = circle(bx + 15.0 * s, by + card_h * 0.5, 4.2 * s) {
                         let mut dp = Paint::default();
                         dp.anti_alias = true;
@@ -1457,27 +1888,18 @@ impl BarRenderer {
                 let auto_rect = ItemRect { x: pad, y, w: inner_w, h: auto_h };
                 let auto_on = vis.start_with_windows;
                 let auto_hov = hovered == Some(HomeAction::ToggleAutostart);
-                if let Some(bg) = rounded_rect(pad, y, inner_w, auto_h, 14.0 * s) {
-                    let mut p = Paint::default();
-                    p.anti_alias = true;
-                    p.set_color(if auto_on {
-                        Color::from_rgba8(0x5a, 0x4f, 0xd8, if auto_hov { 0x7c } else { 0x5c })
-                    } else if auto_hov {
-                        Color::from_rgba8(0xff, 0xff, 0xff, 0x26)
-                    } else {
-                        Color::from_rgba8(0xff, 0xff, 0xff, 0x14)
-                    });
-                    pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                    let mut bp = Paint::default();
-                    bp.anti_alias = true;
-                    bp.set_color(if auto_on {
-                        Color::from_rgba8(0xc0, 0x84, 0xfc, 0x7a)
-                    } else {
-                        Color::from_rgba8(0xff, 0xff, 0xff, 0x24)
-                    });
-                    let st = Stroke { width: 1.0 * s, ..Stroke::default() };
-                    pixmap.stroke_path(&bg, &bp, &st, Transform::identity(), None);
-                }
+                self.draw_3d_glass_button(
+                    pixmap,
+                    pad,
+                    y,
+                    inner_w,
+                    auto_h,
+                    14.0 * s,
+                    if auto_on { Some(indigo) } else { None },
+                    auto_hov,
+                    hfx,
+                    s,
+                );
                 if let Some(dot) = circle(pad + 15.0 * s, y + auto_h * 0.5, 4.2 * s) {
                     let mut dp = Paint::default();
                     dp.anti_alias = true;
@@ -1542,11 +1964,40 @@ impl BarRenderer {
         if let Some(card) = rounded_rect(pad, y, inner_w, card_h, 16.0 * s) {
             let mut cp = Paint::default();
             cp.anti_alias = true;
-            cp.set_color(Color::from_rgba8(0x10, 0x16, 0x2a, 0x52));
+            cp.set_color(Color::from_rgba8(0x10, 0x16, 0x2a, 0x48));
             pixmap.fill_path(&card, &cp, FillRule::Winding, Transform::identity(), None);
+            if let Some(sheen) = rounded_rect(pad + 1.5 * s, y + 1.2 * s, inner_w - 3.0 * s, card_h * 0.36, 14.5 * s) {
+                if let Some(sg) = LinearGradient::new(
+                    Point::from_xy(pad, y + 1.2 * s),
+                    Point::from_xy(pad, y + 1.2 * s + card_h * 0.36),
+                    vec![
+                        GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x1c)),
+                        GradientStop::new(1.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x00)),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut sp = Paint::default();
+                    sp.anti_alias = true;
+                    sp.shader = sg;
+                    pixmap.fill_path(&sheen, &sp, FillRule::Winding, Transform::identity(), None);
+                }
+            }
             let mut cbp = Paint::default();
             cbp.anti_alias = true;
-            cbp.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x36));
+            if let Some(cg) = LinearGradient::new(
+                Point::from_xy(pad, y),
+                Point::from_xy(pad + inner_w, y + card_h),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(0xff, 0xff, 0xff, 0x58)),
+                    GradientStop::new(0.5, Color::from_rgba8(0xba, 0xe6, 0xfd, 0x24)),
+                    GradientStop::new(1.0, Color::from_rgba8(0x99, 0xf6, 0xe4, 0x48)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                cbp.shader = cg;
+            }
             let cst = Stroke { width: 1.0 * s, ..Stroke::default() };
             pixmap.stroke_path(&card, &cbp, &cst, Transform::identity(), None);
         }
@@ -1587,9 +2038,9 @@ impl BarRenderer {
         let mute_rect = ItemRect { x: cx0, y: aud_y, w: mute_w, h: aud_h };
         let vol_minus_rect = ItemRect { x: pad + inner_w - card_pad - pm_w * 2.0 - 4.0 * s, y: aud_y, w: pm_w, h: aud_h };
         let vol_plus_rect = ItemRect { x: pad + inner_w - card_pad - pm_w, y: aud_y, w: pm_w, h: aud_h };
-        self.draw_pill_button(pixmap, mute_rect, if audio_muted { "Unm" } else { "Mute" }, hovered == Some(HomeAction::VolumeMute), audio_muted, accent, text_main, 9.8 * s);
-        self.draw_pill_button(pixmap, vol_minus_rect, "-", hovered == Some(HomeAction::VolumeDown), false, accent, text_main, 13.0 * s);
-        self.draw_pill_button(pixmap, vol_plus_rect, "+", hovered == Some(HomeAction::VolumeUp), false, accent, text_main, 13.0 * s);
+        self.draw_pill_button_fx(pixmap, mute_rect, if audio_muted { "Unm" } else { "Mute" }, hovered == Some(HomeAction::VolumeMute), audio_muted, accent, text_main, 9.8 * s, hfx, s);
+        self.draw_pill_button_fx(pixmap, vol_minus_rect, "-", hovered == Some(HomeAction::VolumeDown), false, accent, text_main, 13.0 * s, hfx, s);
+        self.draw_pill_button_fx(pixmap, vol_plus_rect, "+", hovered == Some(HomeAction::VolumeUp), false, accent, text_main, 13.0 * s, hfx, s);
         targets.push(HomeHitTarget { action: HomeAction::VolumeMute, rect: mute_rect });
         targets.push(HomeHitTarget { action: HomeAction::VolumeDown, rect: vol_minus_rect });
         targets.push(HomeHitTarget { action: HomeAction::VolumeUp, rect: vol_plus_rect });
@@ -1698,7 +2149,7 @@ impl BarRenderer {
         // 3. QUICK SETTINGS — Crisp Windows-11-style 2x2 grid + Settings shortcut
         self.draw_text_left(pixmap, "QUICK SETTINGS", 9.5 * s, pad, y + 6.0 * s, text_dim);
         let set_rect = ItemRect { x: w - pad - 78.0 * s, y: y - 4.0 * s, w: 78.0 * s, h: 20.0 * s };
-        self.draw_pill_button(pixmap, set_rect, "Settings >", hovered == Some(HomeAction::OpenSettings), false, accent, text_main, 9.2 * s);
+        self.draw_pill_button_fx(pixmap, set_rect, "Settings >", hovered == Some(HomeAction::OpenSettings), false, accent, text_main, 9.2 * s, hfx, s);
         targets.push(HomeHitTarget { action: HomeAction::OpenSettings, rect: set_rect });
         y += 18.0 * s;
         let qs_gap = 8.0 * s;
@@ -1735,29 +2186,32 @@ impl BarRenderer {
             let left_rect = ItemRect { x: bx, y, w: split_w, h: row1_h };
             let right_rect = ItemRect { x: bx + split_w, y, w: chev_w, h: row1_h };
 
-            if let Some(full) = rounded_rect(bx, y, col_w, row1_h, 14.0 * s) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color(if *active { win_blue } else { Color::from_rgba8(0xff, 0xff, 0xff, 0x18) });
-                pixmap.fill_path(&full, &p, FillRule::Winding, Transform::identity(), None);
-                let mut bp = Paint::default();
-                bp.anti_alias = true;
-                bp.set_color(if *active {
-                    Color::from_rgba8(0x90, 0xc2, 0xff, 0x70)
-                } else {
-                    Color::from_rgba8(0xff, 0xff, 0xff, 0x26)
-                });
-                let st = Stroke { width: 1.0 * s, ..Stroke::default() };
-                pixmap.stroke_path(&full, &bp, &st, Transform::identity(), None);
-            }
+            self.draw_3d_glass_button(
+                pixmap,
+                bx,
+                y,
+                col_w,
+                row1_h,
+                14.0 * s,
+                if *active { Some(win_blue) } else { None },
+                false,
+                0.0,
+                s,
+            );
             if hovered == Some(*left_act) || hovered == Some(*right_act) {
                 let hr = if hovered == Some(*left_act) { left_rect } else { right_rect };
-                if let Some(hp) = rounded_rect(hr.x + 1.0, hr.y + 1.0, hr.w - 2.0, hr.h - 2.0, 12.0 * s) {
-                    let mut p = Paint::default();
-                    p.anti_alias = true;
-                    p.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x24));
-                    pixmap.fill_path(&hp, &p, FillRule::Winding, Transform::identity(), None);
-                }
+                self.draw_3d_slot_bubble(
+                    pixmap,
+                    hr.x + 2.0 * s,
+                    hr.y + 2.0 * s,
+                    (hr.w - 4.0 * s).max(8.0),
+                    (hr.h - 4.0 * s).max(8.0),
+                    11.0 * s,
+                    0.55 + 0.45 * hfx.min(1.0),
+                    false,
+                    dark,
+                    s,
+                );
             }
             if let Some(div) = rounded_rect(bx + split_w - 0.5 * s, y + 10.0 * s, 1.0 * s, row1_h - 20.0 * s, 0.5) {
                 let mut dp = Paint::default();
@@ -1788,20 +2242,21 @@ impl BarRenderer {
         let gb_chev = col_w - gb_split;
         let g_left = ItemRect { x: pad, y, w: gb_split, h: row2_h };
         let g_right = ItemRect { x: pad + gb_split, y, w: gb_chev, h: row2_h };
-        if let Some(full) = rounded_rect(pad, y, col_w, row2_h, 14.0 * s) {
-            let mut p = Paint::default();
-            p.anti_alias = true;
-            p.set_color(indigo);
-            pixmap.fill_path(&full, &p, FillRule::Winding, Transform::identity(), None);
-        }
+        self.draw_3d_glass_button(pixmap, pad, y, col_w, row2_h, 14.0 * s, Some(indigo), false, 0.0, s);
         if hovered == Some(HomeAction::OpacityCycle) || hovered == Some(HomeAction::OpenGlass) {
             let hr = if hovered == Some(HomeAction::OpacityCycle) { g_left } else { g_right };
-            if let Some(hp) = rounded_rect(hr.x + 1.0, hr.y + 1.0, hr.w - 2.0, hr.h - 2.0, 12.0 * s) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color(Color::from_rgba8(0xff, 0xff, 0xff, 0x24));
-                pixmap.fill_path(&hp, &p, FillRule::Winding, Transform::identity(), None);
-            }
+            self.draw_3d_slot_bubble(
+                pixmap,
+                hr.x + 2.0 * s,
+                hr.y + 2.0 * s,
+                (hr.w - 4.0 * s).max(8.0),
+                (hr.h - 4.0 * s).max(8.0),
+                11.0 * s,
+                0.55 + 0.45 * hfx.min(1.0),
+                false,
+                dark,
+                s,
+            );
         }
         if let Some(div) = rounded_rect(pad + gb_split - 0.5 * s, y + 8.0 * s, 1.0 * s, row2_h - 16.0 * s, 0.5) {
             let mut dp = Paint::default();
@@ -1864,10 +2319,10 @@ impl BarRenderer {
                 let next_rect = ItemRect { x: clr_rect.x - gap_b - nav_w, y: btn_y, w: nav_w, h: btn_h };
                 let prev_rect = ItemRect { x: next_rect.x - gap_b - nav_w, y: btn_y, w: nav_w, h: btn_h };
 
-                self.draw_pill_button(pixmap, prev_rect, "<", hovered == Some(HomeAction::NotifPrevPage), false, accent, text_main, 9.5 * s);
-                self.draw_pill_button(pixmap, next_rect, ">", hovered == Some(HomeAction::NotifNextPage), false, accent, text_main, 9.5 * s);
-                self.draw_pill_button(pixmap, clr_rect, "Clear", hovered == Some(HomeAction::NotifClearAll), false, accent, text_main, 9.0 * s);
-                self.draw_pill_button(pixmap, ref_rect, "Refresh", hovered == Some(HomeAction::NotifRefresh), false, accent, text_main, 9.0 * s);
+                self.draw_pill_button_fx(pixmap, prev_rect, "<", hovered == Some(HomeAction::NotifPrevPage), false, accent, text_main, 9.5 * s, hfx, s);
+                self.draw_pill_button_fx(pixmap, next_rect, ">", hovered == Some(HomeAction::NotifNextPage), false, accent, text_main, 9.5 * s, hfx, s);
+                self.draw_pill_button_fx(pixmap, clr_rect, "Clear", hovered == Some(HomeAction::NotifClearAll), false, accent, text_main, 9.0 * s, hfx, s);
+                self.draw_pill_button_fx(pixmap, ref_rect, "Refresh", hovered == Some(HomeAction::NotifRefresh), false, accent, text_main, 9.0 * s, hfx, s);
                 targets.push(HomeHitTarget { action: HomeAction::NotifPrevPage, rect: prev_rect });
                 targets.push(HomeHitTarget { action: HomeAction::NotifNextPage, rect: next_rect });
                 targets.push(HomeHitTarget { action: HomeAction::NotifClearAll, rect: clr_rect });
@@ -1885,25 +2340,7 @@ impl BarRenderer {
                         let click_rect = ItemRect { x: pad, y: ry, w: inner_w - dis_w - 2.0 * s, h: row_h };
                         let dis_rect = ItemRect { x: pad + inner_w - dis_w, y: ry, w: dis_w, h: row_h };
                         let is_hov = hovered == Some(HomeAction::NotifClick(actual_idx));
-                        if let Some(bg) = rounded_rect(pad, ry, inner_w, row_h, 11.0 * s) {
-                            let mut p = Paint::default();
-                            p.anti_alias = true;
-                            p.set_color(if is_hov {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x2c)
-                            } else {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x15)
-                            });
-                            pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                            let mut bp = Paint::default();
-                            bp.anti_alias = true;
-                            bp.set_color(if is_hov {
-                                Color::from_rgba8(0xff, 0x5f, 0xa8, 0xaa)
-                            } else {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x22)
-                            });
-                            let st = Stroke { width: 0.9 * s, ..Stroke::default() };
-                            pixmap.stroke_path(&bg, &bp, &st, Transform::identity(), None);
-                        }
+                        self.draw_3d_glass_button(pixmap, pad, ry, inner_w, row_h, 11.0 * s, None, is_hov, hfx, s);
                         if let Some(dot) = circle(pad + 11.0 * s, ry + row_h * 0.5, 3.6 * s) {
                             let mut dp = Paint::default();
                             dp.anti_alias = true;
@@ -1958,7 +2395,7 @@ impl BarRenderer {
                 let hdr_txt = clip_feedback.unwrap_or("CAPTURES · DRAG OUT OR CLICK");
                 self.draw_text_left(pixmap, hdr_txt, 8.8 * s, pad, y + 7.0 * s, if clip_feedback.is_some() { accent } else { text_dim });
                 let ref_rect = ItemRect { x: w - pad - 56.0 * s, y: y - 3.0 * s, w: 56.0 * s, h: 20.0 * s };
-                self.draw_pill_button(pixmap, ref_rect, "Refresh", hovered == Some(HomeAction::ClipRefresh), false, accent, text_main, 9.2 * s);
+                self.draw_pill_button_fx(pixmap, ref_rect, "Refresh", hovered == Some(HomeAction::ClipRefresh), false, accent, text_main, 9.2 * s, hfx, s);
                 targets.push(HomeHitTarget { action: HomeAction::ClipRefresh, rect: ref_rect });
                 y += 19.0 * s;
 
@@ -1972,17 +2409,7 @@ impl BarRenderer {
                         let cx = pad + idx as f32 * (card_w + card_gap);
                         let rect = ItemRect { x: cx, y, w: card_w, h: card_h };
                         let is_hov = hovered == Some(HomeAction::ClipMedia(idx));
-                        if let Some(bg) = rounded_rect(cx, y, card_w, card_h, 11.0 * s) {
-                            let mut p = Paint::default();
-                            p.anti_alias = true;
-                            p.set_color(Color::from_rgba8(0x0c, 0x0e, 0x18, if is_hov { 0x8a } else { 0x58 }));
-                            pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                            let mut bp = Paint::default();
-                            bp.anti_alias = true;
-                            bp.set_color(if is_hov { accent } else { Color::from_rgba8(0xff, 0xff, 0xff, 0x34) });
-                            let st = Stroke { width: (if is_hov { 1.5 } else { 1.0 }) * s, ..Stroke::default() };
-                            pixmap.stroke_path(&bg, &bp, &st, Transform::identity(), None);
-                        }
+                        self.draw_3d_glass_button(pixmap, cx, y, card_w, card_h, 11.0 * s, None, is_hov, hfx, s);
                         if let Some(bytes) = mc.thumb_rgba {
                             if let Some(src) = PixmapRef::from_bytes(bytes, mc.thumb_w, mc.thumb_h) {
                                 let pad_i = 4.0 * s;
@@ -2034,16 +2461,8 @@ impl BarRenderer {
                     for (idx, clip) in clips.iter().take(2).enumerate() {
                         let ry = y + idx as f32 * (row_h + row_gap);
                         let rect = ItemRect { x: pad, y: ry, w: inner_w, h: row_h };
-                        if let Some(bg) = rounded_rect(pad, ry, inner_w, row_h, 11.0 * s) {
-                            let mut p = Paint::default();
-                            p.anti_alias = true;
-                            p.set_color(if hovered == Some(HomeAction::ClipCopy(idx)) {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x30)
-                            } else {
-                                Color::from_rgba8(0xff, 0xff, 0xff, 0x16)
-                            });
-                            pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                        }
+                        let is_hov = hovered == Some(HomeAction::ClipCopy(idx));
+                        self.draw_3d_glass_button(pixmap, pad, ry, inner_w, row_h, 11.0 * s, None, is_hov, hfx, s);
                         self.draw_text_left(pixmap, &truncate_chars(clip, 40), 10.5 * s, pad + 12.0 * s, ry + row_h * 0.5, text_main);
                         targets.push(HomeHitTarget { action: HomeAction::ClipCopy(idx), rect });
                     }
@@ -2273,20 +2692,18 @@ impl BarRenderer {
         targets
     }
 
-    /// Render the header chrome for a live DWM window preview card (`270 × 184` logical px).
+    /// Render a single or multi-window live DWM preview strip (side-by-side cards).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_preview_frame(
+    pub fn draw_preview_strip(
         &self,
         pixmap: &mut Pixmap,
-        title: &str,
-        icon_rgba: Option<&[u8]>,
-        icon_w: u32,
-        icon_h: u32,
+        cards: &[PreviewCardView<'_>],
         dark: bool,
         glass_opacity: u8,
         dpi_scale: f32,
-        close_hovered: bool,
-    ) -> PreviewHitTarget {
+        hovered_card: Option<usize>,
+        hovered_close: Option<usize>,
+    ) -> Vec<PreviewCardHit> {
         let s = dpi_scale.clamp(1.0, 3.0);
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
@@ -2339,38 +2756,101 @@ impl BarRenderer {
                 pixmap.fill_rect(full, &hp, Transform::identity(), None);
             }
         }
+
         let text_main = if dark { Color::from_rgba8(0xee, 0xf4, 0xff, 0xff) } else { Color::from_rgba8(0x1d, 0x1a, 0x4a, 0xff) };
         let accent = Color::from_rgba8(0xff, 0x5f, 0xa8, 0xe8);
-
-        let header_h = 28.0 * s;
-        let icon_sz = 16.0 * s;
-        self.draw_icon_or_badge(pixmap, title, icon_rgba, icon_w, icon_h, 12.0 * s, (header_h - icon_sz) * 0.5 + 2.0 * s, icon_sz, 9.5 * s, s);
-        self.draw_text_left(pixmap, &truncate_chars(title, 24), 11.0 * s, 34.0 * s, header_h * 0.5 + 2.0 * s, text_main);
-
-        let cw = 22.0 * s;
-        let ch = 20.0 * s;
-        let close_rect = ItemRect {
-            x: w - cw - 10.0 * s,
-            y: 5.0 * s,
-            w: cw,
-            h: ch,
-        };
-        if let Some(cp) = rounded_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, 8.0 * s) {
-            let mut p = Paint::default();
-            p.anti_alias = true;
-            p.set_color(if close_hovered { accent } else { Color::from_rgba8(0xff, 0xff, 0xff, 0x24) });
-            pixmap.fill_path(&cp, &p, FillRule::Winding, Transform::identity(), None);
+        let n = cards.len();
+        if n == 0 {
+            return Vec::new();
         }
-        self.draw_text_centered(
-            pixmap,
-            "x",
-            11.5 * s,
-            close_rect.x + cw * 0.5,
-            close_rect.y + ch * 0.5,
-            text_main,
-        );
 
-        PreviewHitTarget { close_rect }
+        let mut hits = Vec::with_capacity(n);
+        if n == 1 {
+            let c = &cards[0];
+            let card_rect = ItemRect { x: 0.0, y: 0.0, w, h };
+            let header_h = 28.0 * s;
+            let icon_sz = 16.0 * s;
+            self.draw_icon_or_badge(pixmap, c.title, c.icon_rgba, c.icon_w, c.icon_h, 12.0 * s, (header_h - icon_sz) * 0.5 + 2.0 * s, icon_sz, 9.5 * s, s);
+            self.draw_text_left(pixmap, &truncate_chars(c.title, 24), 11.0 * s, 34.0 * s, header_h * 0.5 + 2.0 * s, text_main);
+
+            let cw = 22.0 * s;
+            let ch = 20.0 * s;
+            let close_rect = ItemRect { x: w - cw - 10.0 * s, y: 5.0 * s, w: cw, h: ch };
+            if let Some(cp) = rounded_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, 8.0 * s) {
+                let mut p = Paint::default();
+                p.anti_alias = true;
+                p.set_color(if hovered_close == Some(0) { accent } else { Color::from_rgba8(0xff, 0xff, 0xff, 0x24) });
+                pixmap.fill_path(&cp, &p, FillRule::Winding, Transform::identity(), None);
+            }
+            self.draw_text_centered(pixmap, "x", 11.5 * s, close_rect.x + cw * 0.5, close_rect.y + ch * 0.5, text_main);
+            let thumb_rect = ItemRect { x: 8.0 * s, y: 30.0 * s, w: (w - 16.0 * s).max(16.0), h: (h - 38.0 * s).max(16.0) };
+            hits.push(PreviewCardHit { card_rect, close_rect, thumb_rect });
+            return hits;
+        }
+
+        let outer = 8.0 * s;
+        let gap = 8.0 * s;
+        let card_w = ((w - outer * 2.0 - gap * (n as f32 - 1.0)) / n as f32).max(60.0 * s);
+        let card_h = (h - outer * 2.0).max(60.0 * s);
+        let header_h = 26.0 * s;
+        let icon_sz = 14.0 * s;
+        let max_chars = ((card_w / s - 62.0) / 6.2).clamp(8.0, 22.0) as usize;
+
+        for (i, c) in cards.iter().enumerate() {
+            let cx = outer + i as f32 * (card_w + gap);
+            let cy = outer;
+            let card_rect = ItemRect { x: cx, y: cy, w: card_w, h: card_h };
+            let is_hov = hovered_card == Some(i);
+
+            if let Some(bg) = rounded_rect(cx, cy, card_w, card_h, 11.0 * s) {
+                let mut p = Paint::default();
+                p.anti_alias = true;
+                p.set_color(if is_hov {
+                    Color::from_rgba8(0xff, 0xff, 0xff, 0x24)
+                } else if c.is_active {
+                    Color::from_rgba8(0x5a, 0x4f, 0xd8, 0x2c)
+                } else {
+                    Color::from_rgba8(0xff, 0xff, 0xff, 0x10)
+                });
+                pixmap.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+
+                let mut bp = Paint::default();
+                bp.anti_alias = true;
+                bp.set_color(if is_hov {
+                    Color::from_rgba8(0xff, 0x7a, 0xc6, 0xdd)
+                } else if c.is_active {
+                    Color::from_rgba8(0xba, 0xe6, 0xfd, 0xaa)
+                } else {
+                    Color::from_rgba8(0xff, 0xff, 0xff, 0x2a)
+                });
+                let st = Stroke { width: (if is_hov || c.is_active { 1.25 } else { 0.9 }) * s, ..Stroke::default() };
+                pixmap.stroke_path(&bg, &bp, &st, Transform::identity(), None);
+            }
+
+            self.draw_icon_or_badge(pixmap, c.title, c.icon_rgba, c.icon_w, c.icon_h, cx + 8.0 * s, cy + (header_h - icon_sz) * 0.5 + 1.0 * s, icon_sz, 8.5 * s, s);
+            self.draw_text_left(pixmap, &truncate_chars(c.title, max_chars), 10.2 * s, cx + 26.0 * s, cy + header_h * 0.5 + 1.0 * s, text_main);
+
+            let cw = 20.0 * s;
+            let ch = 18.0 * s;
+            let close_rect = ItemRect { x: cx + card_w - cw - 6.0 * s, y: cy + 5.0 * s, w: cw, h: ch };
+            if let Some(cp) = rounded_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, 7.0 * s) {
+                let mut p = Paint::default();
+                p.anti_alias = true;
+                p.set_color(if hovered_close == Some(i) { accent } else { Color::from_rgba8(0xff, 0xff, 0xff, 0x24) });
+                pixmap.fill_path(&cp, &p, FillRule::Winding, Transform::identity(), None);
+            }
+            self.draw_text_centered(pixmap, "x", 10.5 * s, close_rect.x + cw * 0.5, close_rect.y + ch * 0.5, text_main);
+
+            let thumb_rect = ItemRect {
+                x: cx + 6.0 * s,
+                y: cy + header_h + 2.0 * s,
+                w: (card_w - 12.0 * s).max(16.0),
+                h: (card_h - header_h - 8.0 * s).max(16.0),
+            };
+            hits.push(PreviewCardHit { card_rect, close_rect, thumb_rect });
+        }
+
+        hits
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2623,7 +3103,8 @@ impl BarRenderer {
         text_color: Color,
         font_sz: f32,
     ) {
-        self.draw_pill_button_fx(pixmap, rect, label, hovered, primary, accent, text_color, font_sz, 1.0, 1.0);
+        let s = (font_sz / 10.5).clamp(1.0, 2.5);
+        self.draw_pill_button_fx(pixmap, rect, label, hovered, primary, accent, text_color, font_sz, 1.0, s);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2640,57 +3121,28 @@ impl BarRenderer {
         hover_anim: f32,
         s: f32,
     ) {
-        let fx = if hovered { hover_anim.clamp(0.0, 1.3) } else { 0.0 };
-        let expand = 1.4 * s * fx;
-        let rx = rect.x - expand;
-        let ry = rect.y - expand * 0.6;
-        let rw = rect.w + expand * 2.0;
-        let rh = rect.h + expand * 1.2;
-
-        if hovered && fx > 0.05 {
-            if let Some(glow) = rounded_rect(rx - 2.0 * s, ry - 1.5 * s, rw + 4.0 * s, rh + 3.0 * s, (rh + 3.0 * s) * 0.5) {
-                let mut gp = Paint::default();
-                gp.anti_alias = true;
-                gp.set_color(if primary {
-                    Color::from_rgba8(0xff, 0x5f, 0xa8, (fx * 0x48 as f32).min(96.0) as u8)
-                } else {
-                    Color::from_rgba8(0xba, 0xe6, 0xfd, (fx * 0x36 as f32).min(78.0) as u8)
-                });
-                pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
-            }
-        }
-
-        if let Some(p) = rounded_rect(rx, ry, rw, rh, rh * 0.5) {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
-            paint.set_color(if primary {
-                accent
-            } else if hovered {
-                Color::from_rgba8(0xff, 0xff, 0xff, (0x2a as f32 + fx * 0x1e as f32).min(80.0) as u8)
-            } else {
-                Color::from_rgba8(0xff, 0xff, 0xff, 0x1c)
-            });
-            pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-
-            if hovered && fx > 0.05 {
-                let mut rp = Paint::default();
-                rp.anti_alias = true;
-                rp.set_color(if primary {
-                    Color::from_rgba8(0xff, 0xd4, 0xeb, (fx * 0xe8 as f32).min(245.0) as u8)
-                } else {
-                    Color::from_rgba8(0xe0, 0xf2, 0xfe, (fx * 0xd0 as f32).min(220.0) as u8)
-                });
-                let st = Stroke { width: 1.15 * s, ..Stroke::default() };
-                pixmap.stroke_path(&p, &rp, &st, Transform::identity(), None);
-            }
-        }
+        let fx = if hovered { hover_anim.clamp(0.0, 1.25) } else { 0.0 };
+        let tint = if primary { Some(accent) } else { None };
+        self.draw_3d_glass_button(
+            pixmap,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            rect.h * 0.5,
+            tint,
+            hovered,
+            hover_anim,
+            s,
+        );
         let scale_f = 1.0 + 0.04 * fx;
+        let dy = -0.6 * s * fx;
         self.draw_text_centered(
             pixmap,
             label,
             font_sz * scale_f,
             rect.x + rect.w * 0.5,
-            rect.y + rect.h * 0.5,
+            rect.y + rect.h * 0.5 + dy,
             text_color,
         );
     }
