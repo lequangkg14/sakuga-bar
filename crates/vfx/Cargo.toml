@@ -1,0 +1,9 @@
+[package]
+name = "vfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motion = { path = "../motion" }
+tiny-skia = "0.11"

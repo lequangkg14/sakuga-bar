@@ -1,0 +1,15 @@
+vfx_enabled = true
+bar_height = 50
+edge = "bottom"
+theme = "dark"
+glass_opacity = 14
+auto_hide = true
+
+# Individual bar island visibility (also toggleable live inside Home Panel -> Settings >)
+show_cpu = true
+show_ram = true
+show_gpu = true
+show_disk = true
+show_temp = true
+show_pill = true
+show_battery = true
