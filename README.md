@@ -4,6 +4,16 @@ A lightweight, native **Windows 10/11 (x64)** floating **3D Liquid Glass** taskb
 
 Single ~1.5 MB portable executable. No Electron, no WebView2, no admin rights required.
 
+## Screenshots
+
+![sakuga-bar floating 3D Liquid Glass taskbar](docs/screenshots/floating-bar.png)
+*Floating 3D Liquid Glass islands with live hardware telemetry (`CPU`, `RAM`, `GPU`, `Disk`, `Thermal`), pinned apps, and status tray.*
+
+<p align="center">
+  <img src="docs/screenshots/calendar-popup.png" width="380" alt="sakuga-bar standalone Calendar popup" />
+</p>
+<p align="center"><em>Standalone interactive month calendar popup with frosted glass bevel.</em></p>
+
 ## Highlights
 - **Low RAM & Zero-Idle-GPU Design:** Pure Win32 per-pixel layered windows (`UpdateLayeredWindow`) + `tiny-skia` + `fontdue` (~30 MB private RAM at idle). All hardware polling runs on a pausable background worker thread that sleeps when the bar is auto-hidden.
 - **3D Optical Liquid Glass:** Multi-layer soft ambient drop shadow, nested frosted inner bevel strokes, directional rim glints, and live-adjustable transparency (`5%–85%`).
